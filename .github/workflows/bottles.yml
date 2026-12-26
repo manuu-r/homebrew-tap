@@ -8,7 +8,7 @@ on:
       tag:
         description: Release tag to bottle
         required: true
-        default: v0.2.0
+        default: v0.3.0
 
 permissions: {}
 
@@ -42,7 +42,7 @@ jobs:
 
       - name: Wait for matching formula
         run: |
-          for _ in {1..24}
+          for _ in {1..60}
           do
             git fetch origin main
             if git show origin/main:Formula/gauge.rb | grep -Fq "/${RELEASE_TAG}.tar.gz"

@@ -1,7 +1,6 @@
 //! Activity: what needs you, how much each agent used, and on which days.
 //!
-//! One period is shown at a time. The numbers answer a question in words first
-//! ("313.7M tokens, mostly re-read from cache") and only then as a chart.
+//! One period is shown at a time, with totals above the daily chart.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -17,8 +16,10 @@ use objc2_foundation::{
     MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString,
 };
 
-use crate::canvas::{self, provider_color, rect, FlippedView, MEDIUM, REGULAR, SEMIBOLD};
-use crate::{post_action, AppAction};
+use crate::canvas::{
+    self, group_digits, provider_color, rect, FlippedView, MEDIUM, REGULAR, SEMIBOLD,
+};
+use crate::{approvals, post_action, review_ui, AppAction};
 
 const WIDTH: f64 = 600.0;
 const HEIGHT: f64 = 680.0;
@@ -101,6 +102,10 @@ impl ActivityWindow {
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.window.isVisible()
+    }
+
     pub fn show(&mut self, data: &Monitoring) {
         self.render(data);
         let mtm = MainThreadMarker::new().expect("activity must be shown on the main thread");
@@ -112,8 +117,17 @@ impl ActivityWindow {
 
     pub fn render(&mut self, data: &Monitoring) {
         let period = PERIOD.with(Cell::get);
+        // A hook can stop waiting while the same request remains visible.
+        let live: Vec<_> = data
+            .attention
+            .requests
+            .iter()
+            .map(|request| approvals::is_live(&request.id))
+            .collect();
+        let today = Local::now().date_naive();
+        let minute = (!live.is_empty()).then(|| gauge::now_seconds() / 60);
         let signature = format!(
-            "{period}:{}",
+            "{period}:{live:?}:{today}:{minute:?}:{}",
             serde_json::to_string(data).unwrap_or_default()
         );
         if signature == self.rendered {
@@ -124,9 +138,9 @@ impl ActivityWindow {
         let mtm = MainThreadMarker::new().expect("activity must be rendered on the main thread");
         let view = FlippedView::new(WIDTH, mtm);
         let mut y = 24.0;
-        y = attention(&view, data, y);
+        y = attention(&view, data, &live, y);
         y = totals(&view, &self.target, data, period, y);
-        if data.ready {
+        if data.ready && !data.tokens.providers.is_empty() {
             y = daily_chart(&view, data, y);
             y = by_model(&view, data, period, y);
             y = footnote(&view, data, y);
@@ -147,7 +161,7 @@ impl ActivityWindow {
 
 // ----------------------------------------------------------------- sections --
 
-fn attention(view: &NSView, data: &Monitoring, mut y: f64) -> f64 {
+fn attention(view: &NSView, data: &Monitoring, live: &[bool], mut y: f64) -> f64 {
     let requests = &data.attention.requests;
     if requests.is_empty() {
         return y;
@@ -155,7 +169,7 @@ fn attention(view: &NSView, data: &Monitoring, mut y: f64) -> f64 {
     heading(view, "Needs you", y);
     y += 30.0;
     let now = gauge::now_seconds();
-    for request in requests {
+    for (request, &live) in requests.iter().zip(live) {
         let card = canvas::fill(
             view,
             rect(PAD, y, CONTENT, 0.0),
@@ -206,19 +220,25 @@ fn attention(view: &NSView, data: &Monitoring, mut y: f64) -> f64 {
             &NSColor::labelColor(),
         );
         y += 8.0;
-        y += canvas::paragraph(
-            view,
-            &format!(
+        let footer = if live {
+            format!("{} session · {}", request.provider, request.session)
+        } else {
+            format!(
                 "Reply in the original {} session · {}",
                 request.provider, request.session
-            ),
+            )
+        };
+        let footer_height = canvas::paragraph(
+            view,
+            &footer,
             PAD + 16.0,
-            y,
-            inner,
+            y + 5.0,
+            inner - review_ui::ACTION_WIDTH - 8.0,
             11.0,
             &NSColor::secondaryLabelColor(),
         );
-        y += 14.0;
+        review_ui::request_button(view, &request.id, live, PAD + CONTENT - 16.0, y);
+        y += (footer_height + 5.0).max(review_ui::ACTION_HEIGHT) + 10.0;
         card.setFrame(rect(PAD, top, CONTENT, y - top));
         y += 10.0;
     }
@@ -269,7 +289,7 @@ fn totals(
     if providers.is_empty() {
         canvas::text(
             view,
-            "No agents are switched on in Settings.",
+            "Enable Codex or Claude in Settings to see token history.",
             PAD,
             y,
             CONTENT,
@@ -717,18 +737,6 @@ fn ago(created_at: u64, now: u64) -> String {
         seconds @ 3_600..=86_399 => format!("{}h ago", seconds / 3_600),
         seconds => format!("{}d ago", seconds / 86_400),
     }
-}
-
-fn group_digits(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 #[cfg(test)]

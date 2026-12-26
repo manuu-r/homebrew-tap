@@ -1,5 +1,5 @@
 class Gauge < Formula
-  desc "Show remaining Codex and Claude agent quota"
+  desc "Monitor Codex, Claude and Cursor quotas in the macOS menu bar"
   homepage "https://github.com/manuu-r/homebrew-tap"
   url "https://github.com/manuu-r/homebrew-tap/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "90e36ed50b724aa5d70ad88f32fa6f60c8f0b62546e59a716bf6770cc2fdec2f"

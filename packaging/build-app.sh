@@ -12,9 +12,8 @@ cp "${root}/packaging/Gauge.icns" "${app}/Contents/Resources/Gauge.icns"
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${root}/Cargo.toml" | head -1)"
 plutil -replace CFBundleShortVersionString -string "${version}" "${app}/Contents/Info.plist"
 
-# Ad-hoc signing gives local builds one stable identity for Bluetooth,
-# Calendar, Keychain, and local-network privacy grants. Release builds can set
-# GAUGE_SIGNING_IDENTITY to a Developer ID Application identity.
+# Sign local builds ad hoc. Set GAUGE_SIGNING_IDENTITY to use a Developer ID
+# Application identity for distribution.
 identity="${GAUGE_SIGNING_IDENTITY:--}"
 codesign --force --deep --sign "${identity}" "${app}"
 echo "Built ${app}"

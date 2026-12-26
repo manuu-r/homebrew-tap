@@ -4,20 +4,21 @@
 //! written back, and the token is handed to curl over stdin so it stays out of
 //! the process table.
 
-use crate::Limit;
-use chrono::DateTime;
+use crate::{reset::parse_reset, Limit};
 use serde_json::Value;
 use std::{
     env, fs,
-    io::Write,
+    io::{self, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn fetch() -> Result<Vec<Limit>, String> {
     let token = access_token()?;
@@ -51,23 +52,58 @@ fn access_token() -> Result<String, String> {
 /// The token lives in the macOS keychain, or in a plain file elsewhere.
 fn credentials() -> Result<String, String> {
     let account = env::var("USER").unwrap_or_default();
-    let keychain = Command::new("security")
-        .args(["find-generic-password", "-a", &account, "-w", "-s"])
-        .arg(KEYCHAIN_SERVICE)
-        .output();
-
-    if let Ok(output) = keychain {
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-        }
-    }
+    let keychain = read_keychain(
+        Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-a", &account, "-w", "-s"])
+            .arg(KEYCHAIN_SERVICE),
+        KEYCHAIN_TIMEOUT,
+    );
+    let error = match keychain {
+        Ok(output) => return Ok(String::from_utf8_lossy(&output).trim().to_string()),
+        Err(error) => error,
+    };
 
     let path = config_dir().join(".credentials.json");
-    fs::read_to_string(&path).map_err(|error| {
+    fs::read_to_string(&path).map_err(|file_error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            return "Claude Keychain access timed out; check the Mac for a permission prompt"
+                .into();
+        }
         format!(
-            "no keychain entry and {} is unreadable ({error}); sign in with `claude` first",
+            "no keychain entry and {} is unreadable ({file_error}); sign in with `claude` first",
             path.display()
         )
+    })
+}
+
+// A locked Keychain or an unanswered prompt can otherwise block every refresh.
+fn read_keychain(command: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return reader.join().unwrap(),
+                Ok(Some(_)) => return Err(io::ErrorKind::NotFound.into()),
+                Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    result?;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
     })
 }
 
@@ -78,8 +114,8 @@ fn config_dir() -> PathBuf {
 }
 
 fn request_usage(token: &str) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("curl")
-        .args(["--silent", "--show-error", "--config", "-"])
+    let mut child = Command::new("/usr/bin/curl")
+        .args(["--disable", "--silent", "--show-error", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -139,24 +175,33 @@ fn split_status(mut body: Vec<u8>) -> Result<Vec<u8>, String> {
     }
 }
 
-/// `limits` is the normalized view of every metered window.
+/// Claude's usage endpoint can return a normalized limits list, keyed
+/// utilization windows, or both. Both formats report percentages.
 pub fn parse(body: &[u8]) -> Result<Vec<Limit>, String> {
     let payload: Value = serde_json::from_slice(body)
         .map_err(|error| format!("unable to parse Claude usage: {error}"))?;
 
-    let limits: Vec<Limit> = payload
-        .get("limits")
-        .and_then(Value::as_array)
-        .unwrap_or(&Vec::new())
-        .iter()
-        .filter_map(|entry| {
-            Some(Limit {
-                label: label(entry.get("kind")?.as_str()?),
-                used_percent: entry.get("percent")?.as_f64()?,
-                resets_at: reset_timestamp(entry),
-            })
-        })
-        .collect();
+    let mut limits = Vec::new();
+    if let Some(entries) = payload["limits"].as_array() {
+        for entry in entries {
+            if let Some(kind) = entry["kind"].as_str() {
+                add_window(&mut limits, kind, entry);
+            }
+        }
+    }
+    if let Some(entries) = payload.as_object() {
+        for (kind, entry) in entries {
+            if entry.get("utilization").is_some() {
+                add_window(&mut limits, kind, entry);
+            }
+        }
+    }
+    limits.sort_by_key(|limit| match limit.label.as_str() {
+        "5-hour" => 0,
+        "Weekly" => 1,
+        "Extra usage" => 3,
+        _ => 2,
+    });
 
     match limits.is_empty() {
         true => Err("Claude reported no usage windows (subscription plans only)".to_string()),
@@ -164,42 +209,57 @@ pub fn parse(body: &[u8]) -> Result<Vec<Limit>, String> {
     }
 }
 
-fn reset_timestamp(entry: &Value) -> Option<u64> {
-    for key in ["resetsAt", "resets_at", "resetAt", "reset_at"] {
-        let Some(value) = entry.get(key) else {
-            continue;
-        };
-        if let Some(timestamp) = value.as_u64() {
-            return Some(normalize_timestamp(timestamp));
-        }
-        if let Some(value) = value.as_str() {
-            if let Ok(timestamp) = value.parse::<u64>() {
-                return Some(normalize_timestamp(timestamp));
-            }
-            if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
-                return u64::try_from(timestamp.timestamp()).ok();
-            }
-        }
+fn add_window(limits: &mut Vec<Limit>, kind: &str, entry: &Value) {
+    if kind.is_empty()
+        || entry["is_enabled"] == false
+        || (kind == "extra_usage" && entry.get("monthly_limit").is_some_and(Value::is_null))
+    {
+        return;
     }
-    None
-}
-
-fn normalize_timestamp(timestamp: u64) -> u64 {
-    // Claude has used both seconds and milliseconds in usage responses.
-    if timestamp >= 100_000_000_000 {
-        timestamp / 1_000
+    let Some(used_percent) = entry["percent"]
+        .as_f64()
+        .or_else(|| entry["utilization"].as_f64())
+    else {
+        return;
+    };
+    let label = label(kind);
+    let resets_at = ["resetsAt", "resets_at", "resetAt", "reset_at"]
+        .iter()
+        .find_map(|key| entry.get(key).and_then(parse_reset));
+    if let Some(existing) = limits.iter_mut().find(|limit| {
+        limit.label == label
+            && (limit.resets_at.is_none() || resets_at.is_none() || limit.resets_at == resets_at)
+    }) {
+        existing.resets_at = existing.resets_at.or(resets_at);
     } else {
-        timestamp
+        limits.push(Limit {
+            label,
+            used_percent,
+            resets_at,
+        });
     }
 }
 
 fn label(kind: &str) -> String {
     match kind {
-        "session" => "5-hour".to_string(),
-        "weekly_all" => "Weekly".to_string(),
-        "weekly_opus" => "Weekly (Opus)".to_string(),
-        "weekly_sonnet" => "Weekly (Sonnet)".to_string(),
-        other => other.replace('_', " "),
+        "session" | "five_hour" => "5-hour".to_string(),
+        "weekly_all" | "seven_day" => "Weekly".to_string(),
+        "weekly_oauth_apps" | "seven_day_oauth_apps" => "Weekly (OAuth apps)".to_string(),
+        "extra_usage" => "Extra usage".into(),
+        other => {
+            if let Some(name) = other
+                .strip_prefix("seven_day_")
+                .or_else(|| other.strip_prefix("weekly_"))
+            {
+                let mut name = name.replace('_', " ");
+                if let Some(first) = name.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                format!("Weekly ({name})")
+            } else {
+                other.replace('_', " ")
+            }
+        }
     }
 }
 
@@ -208,4 +268,23 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keychain_reader_returns_output_and_reaps_an_unanswered_prompt() {
+        let output = read_keychain(
+            Command::new("/bin/echo").arg("dummy"),
+            Duration::from_secs(2),
+        );
+        assert_eq!(output.unwrap(), b"dummy\n");
+        let stalled = read_keychain(
+            Command::new("/bin/sleep").arg("5"),
+            Duration::from_millis(50),
+        );
+        assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 }

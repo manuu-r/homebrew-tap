@@ -1,8 +1,8 @@
 #!/bin/bash
 # Point Formula/gauge.rb at a released tag.
 #
-#   git tag -a v0.2.0 -m "Gauge 0.2.0" && git push origin v0.2.0
-#   ./packaging/release.sh 0.2.0
+#   git tag -a v0.3.0 -m "Gauge 0.3.0" && git push origin v0.3.0
+#   ./packaging/release.sh 0.3.0
 #
 # The tag must be pushed first: GitHub builds the source tarball from it, and
 # its checksum cannot be known until it exists.
@@ -15,7 +15,12 @@ formula="${root}/Formula/gauge.rb"
 url="https://github.com/manuu-r/homebrew-tap/archive/refs/tags/${tag}.tar.gz"
 
 echo "Fetching ${url}"
-checksum="$(curl --fail --silent --show-error --location "${url}" | shasum -a 256 | cut -d' ' -f1)"
+archive="$(mktemp)"
+trap 'rm -f "$archive"' EXIT
+curl --disable --fail --retry 4 --retry-all-errors --retry-delay 2 \
+  --silent --show-error --location "$url" --output "$archive"
+test "$(gzip -dc "$archive" | git get-tar-commit-id)" = "$(git rev-parse "$tag^{commit}")"
+checksum="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
 
 /usr/bin/sed -i '' \
   -e "s|^  url \".*\"$|  url \"${url}\"|" \
@@ -23,7 +28,7 @@ checksum="$(curl --fail --silent --show-error --location "${url}" | shasum -a 25
   "${formula}"
 
 # Bottle checksums belong to the previous version until CI rebuilds them.
-/usr/bin/sed -i '' '/^  bottle do$/,/^  end$/d' "${formula}"
+/usr/bin/perl -0pi -e 's/^  bottle do\n.*?^  end\n\n?//ms' "${formula}"
 
 echo "Updated Formula/gauge.rb (sha256 ${checksum})"
 echo "Commit and push it, then: brew install manuu-r/tap/gauge"

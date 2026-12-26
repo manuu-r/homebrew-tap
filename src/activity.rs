@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    hash::{DefaultHasher, Hasher},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -101,8 +103,53 @@ struct CachedFile {
     modified: Option<SystemTime>,
     inode: u64,
     len: u64,
+    marker: u64,
     state: ParseState,
 }
+
+// An in-place rewrite can keep the inode and grow the file. Sample the start
+// and the last complete line boundary without caching transcript text.
+fn append_marker(file: &fs::File, offset: u64) -> io::Result<u64> {
+    let mut sample = [0; 2048];
+    let mut hash = DefaultHasher::new();
+    let head = offset.min(sample.len() as u64);
+    let tail = (offset - head).min(sample.len() as u64);
+    for (start, count) in [(0, head), (offset - tail, tail)] {
+        let bytes = &mut sample[..count as usize];
+        file.read_exact_at(bytes, start)?;
+        hash.write(bytes);
+    }
+    Ok(hash.finish())
+}
+
+impl CachedFile {
+    fn read(path: &Path, provider: &str, old: Option<Self>) -> io::Result<Self> {
+        let mut file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let mut state = match old {
+            Some(c)
+                if c.inode == metadata.ino()
+                    && metadata.len() > c.len
+                    && append_marker(&file, c.state.offset)? == c.marker =>
+            {
+                c.state
+            }
+            _ => ParseState::default(),
+        };
+        file.seek(SeekFrom::Start(state.offset))?;
+        // Leave writes made during a scan for the next pass.
+        let bytes = (&file).take(metadata.len() - state.offset);
+        parse_append(BufReader::new(bytes), provider, &mut state)?;
+        Ok(Self {
+            modified: metadata.modified().ok(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            marker: append_marker(&file, state.offset)?,
+            state,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct UsageReader {
     cache: HashMap<PathBuf, CachedFile>,
@@ -172,32 +219,15 @@ impl UsageReader {
                     }
                 };
                 let changed = self.cache.get(&path).is_none_or(|c| {
-                    c.modified != metadata.modified().ok() || c.len != metadata.len()
+                    c.inode != metadata.ino()
+                        || c.modified != metadata.modified().ok()
+                        || c.len != metadata.len()
                 });
                 if changed {
-                    use std::os::unix::fs::MetadataExt;
                     let old = self.cache.remove(&path);
-                    let mut state = match old {
-                        Some(c) if c.inode == metadata.ino() && metadata.len() > c.len => c.state,
-                        _ => ParseState::default(),
-                    };
-                    match fs::File::open(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut file| {
-                            file.seek(SeekFrom::Start(state.offset))
-                                .map_err(|e| e.to_string())?;
-                            parse_append(BufReader::new(file), provider, &mut state)
-                        }) {
-                        Ok(()) => {
-                            self.cache.insert(
-                                path.clone(),
-                                CachedFile {
-                                    modified: metadata.modified().ok(),
-                                    inode: metadata.ino(),
-                                    len: metadata.len(),
-                                    state,
-                                },
-                            );
+                    match CachedFile::read(&path, provider, old) {
+                        Ok(file) => {
+                            self.cache.insert(path.clone(), file);
                         }
                         Err(e) => stats.errors.push(format!("{}: {e}", path.display())),
                     }
@@ -257,6 +287,7 @@ impl UsageReader {
                 .add(record.tokens);
         }
         stats.providers = providers.into_values().collect();
+        stats.providers.sort_by_key(|row| row.provider != "Codex");
         stats.daily = daily
             .into_iter()
             .rev()
@@ -297,13 +328,11 @@ fn parse_append(
     mut reader: impl BufRead,
     provider: &str,
     state: &mut ParseState,
-) -> Result<(), String> {
+) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let count = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
+        let count = reader.read_until(b'\n', &mut line)?;
         if count == 0 || !line.ends_with(b"\n") {
             break;
         }
@@ -598,14 +627,74 @@ mod tests {
     }
 
     #[test]
-    fn calendar_periods_duplicates_cache_and_disabled_providers() {
+    fn replacements_and_larger_rewrites_discard_previous_token_records() {
+        let dir = std::env::temp_dir().join(format!("gauge-replace-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let replacement = dir.join("replacement.tmp");
+        let roots = [("Codex", dir.clone())];
+        let now = DateTime::parse_from_rfc3339("2026-09-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Local);
+        let row = |id: &str, count: u64| {
+            json!({"type":"token_usage_record","timestamp":"2026-09-15T10:00:00Z",
+                "payload":{"response_id":id,"usage":{"input_tokens":count}}})
+            .to_string()
+                + "\n"
+        };
+        let mut reader = UsageReader::default();
+        let mut total = || {
+            let stats = reader.collect_roots(&roots, now);
+            assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+            stats.providers[0].all_time.tokens.total()
+        };
+
+        fs::write(&path, row("a", 10)).unwrap();
+        assert_eq!(total(), 10);
+        let first = fs::metadata(&path).unwrap();
+        fs::write(&replacement, row("b", 20)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(first.modified().unwrap())
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let second = fs::metadata(&path).unwrap();
+        assert_eq!(first.modified().unwrap(), second.modified().unwrap());
+        assert_eq!(first.len(), second.len());
+        assert_ne!(first.ino(), second.ino());
+        assert_eq!(total(), 20);
+
+        fs::write(&path, row("c", 30) + &row("d", 40)).unwrap();
+        assert_eq!(second.ino(), fs::metadata(&path).unwrap().ino());
+        assert_eq!(total(), 70);
+
+        // A long, unchanged prefix must not mask a rewrite near the offset.
+        let prefix = " ".repeat(4096) + "\n";
+        fs::write(&path, prefix.clone() + &row("e", 50)).unwrap();
+        assert_eq!(total(), 50);
+        fs::write(&path, prefix + &row("f", 60) + &row("g", 70)).unwrap();
+        assert_eq!(total(), 130);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_periods_duplicates_cache_and_disabled_providers() {
+        use chrono::TimeZone;
+        let noon = |month, day| {
+            Local
+                .with_ymd_and_hms(2026, month, day, 12, 0, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
         let dir = std::env::temp_dir().join(format!("gauge-stats-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let rows = [
-            codex("2026-08-31T12:00:00Z", 100, 0),
-            codex("2026-09-01T12:00:00Z", 200, 0),
-            codex("2026-09-14T12:00:00Z", 300, 0),
-            codex("2026-09-15T12:00:00Z", 400, 0),
+            codex(&noon(8, 31), 100, 0),
+            codex(&noon(9, 1), 200, 0),
+            codex(&noon(9, 14), 300, 0),
+            codex(&noon(9, 15), 400, 0),
         ];
         let text = rows
             .iter()
@@ -615,9 +704,7 @@ mod tests {
             + "\n";
         fs::write(dir.join("a.jsonl"), &text).unwrap();
         fs::write(dir.join("duplicate.jsonl"), &text).unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-09-15T23:59:00+05:30")
-            .unwrap()
-            .with_timezone(&Local);
+        let now = Local.with_ymd_and_hms(2026, 9, 15, 23, 59, 0).unwrap();
         let mut reader = UsageReader::default();
         let roots = [("Codex", dir.clone())];
         let stats = reader.collect_roots(&roots, now);

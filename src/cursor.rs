@@ -4,7 +4,7 @@
 //! curl on stdin, the same way Claude's token is. Gauge never writes it back
 //! and never stores a copy. Token history is not read from Cursor.
 
-use crate::Limit;
+use crate::{reset::parse_reset, Limit};
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::{
@@ -71,8 +71,8 @@ fn sqlite_uri(path: &Path) -> String {
 }
 
 fn request(token: &str, url: &str, body: &str) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("curl")
-        .args(["--silent", "--show-error", "--config", "-"])
+    let mut child = Command::new("/usr/bin/curl")
+        .args(["--disable", "--silent", "--show-error", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -142,10 +142,15 @@ pub fn parse_period(body: &[u8]) -> Result<Vec<Limit>, String> {
         return Err("Cursor reported no included usage limit".into());
     }
     let spent = json_f64(plan.get("includedSpend").unwrap_or(&Value::Null));
+    let resets_at = [&payload, plan].into_iter().find_map(|source| {
+        ["billingCycleEnd", "billing_cycle_end"]
+            .iter()
+            .find_map(|key| source.get(key).and_then(parse_reset))
+    });
     Ok(vec![Limit {
         label: "Included".into(),
         used_percent: (spent / limit * 100.0).clamp(0.0, 100.0),
-        resets_at: payload.get("billingCycleEnd").and_then(epoch_seconds),
+        resets_at,
     }])
 }
 
@@ -165,7 +170,7 @@ pub fn parse_events(body: &[u8]) -> Result<(usize, Vec<UsageEvent>), String> {
 }
 
 fn parse_event(event: &Value) -> Option<UsageEvent> {
-    let at = epoch_seconds(event.get("timestamp")?)?;
+    let at = parse_reset(event.get("timestamp")?)?;
     let at = DateTime::<Utc>::from_timestamp(i64::try_from(at).ok()?, 0)?.with_timezone(&Local);
     let usage = event.get("tokenUsage")?;
     let input = json_u64(usage.get("inputTokens").unwrap_or(&Value::Null));
@@ -205,17 +210,6 @@ fn json_u64(value: &Value) -> u64 {
         .or_else(|| value.as_f64().map(|number| number as u64))
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
         .unwrap_or(0)
-}
-
-fn epoch_seconds(value: &Value) -> Option<u64> {
-    let raw = value
-        .as_u64()
-        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))?;
-    Some(if raw >= 100_000_000_000 {
-        raw / 1_000
-    } else {
-        raw
-    })
 }
 
 #[cfg(test)]

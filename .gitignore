@@ -13,10 +13,6 @@ coverage/
 .pnpm-store/
 .yarn/
 
-# PlatformIO build products and local IDE settings
-.pio/
-.pioenvs/
-.piolibdeps/
 .vscode/
 
 .env

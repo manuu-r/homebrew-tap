@@ -1,13 +1,11 @@
 # Packaging
 
-This repository is both the Gauge source and its Homebrew tap. The formula
-builds a real `Gauge.app`, ad-hoc signs local/Homebrew builds, and retains a
-`gauge` symlink for CLI snapshots. Release distribution should use a Developer
-ID Application identity and notarization so Bluetooth, Calendar, Keychain, and
-local-network and Wi-Fi-detection permissions stay attached to a stable trusted
-app identity.
+This repository contains Gauge and its Homebrew tap. The formula builds
+`Gauge.app`, signs it ad hoc, and links the `gauge` command to the executable
+inside the app. For direct distribution, sign with a Developer ID Application
+identity and notarize the app.
 
-For a local app bundle:
+Build and open a local app bundle with the following commands.
 
 ```sh
 ./packaging/build-app.sh
@@ -20,21 +18,25 @@ the script's ad-hoc signature.
 ## Releasing
 
 ```sh
-VERSION=0.2.0
+VERSION=0.3.0
 git push origin main
 git tag -a "v$VERSION" -m "Gauge $VERSION" && git push origin "v$VERSION"
 ./packaging/release.sh "$VERSION"
-git commit -am "Update formula for $VERSION" && git push origin main
+git commit -m "Update formula for $VERSION" -- Formula/gauge.rb && git push origin main
 ```
 
 `release.sh` downloads the tag's source tarball and writes its `sha256` into
 `Formula/gauge.rb`, removing bottle metadata from the previous version. That
 checksum cannot be computed before the tag is pushed.
 
-After releasing, run the **Build Homebrew bottles** workflow with the new tag.
-It currently builds and tests an Apple Silicon bottle, uploads it to the GitHub
-release, and commits its checksum to `Formula/gauge.rb`. Intel bottle builds are
-temporarily disabled while their OpenSSL dependency is resolved. Matching
+Pushing the tag starts **Build Homebrew bottles**. Push the formula update
+promptly. The workflow waits up to five minutes for the matching formula,
+then builds and tests an Apple Silicon bottle, uploads it to the GitHub
+release, and commits its checksum to `Formula/gauge.rb`. If it times out,
+run the workflow manually with the same tag after updating the formula.
+
+Intel bottle builds are temporarily disabled while their OpenSSL dependency
+is resolved. Matching
 bottle installs skip the build-only Rust and LLVM toolchain.
 
 Because `brew` maps `manuu-r/tap` onto the repo name `homebrew-tap`, users

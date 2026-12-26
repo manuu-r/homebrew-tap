@@ -1,8 +1,9 @@
 //! Codex quota, read over the `codex app-server` JSON-RPC protocol.
 
-use crate::Limit;
+use crate::{reset::parse_reset, Limit};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     env,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
@@ -105,20 +106,87 @@ pub fn parse(response: &Value) -> Result<Vec<Limit>, String> {
     }
     let result = response.get("result").ok_or("codex sent no result")?;
 
-    // Accounts metered across several buckets expose them by limit id; the
-    // flat `rateLimits` view is the single-bucket equivalent. Spark is a
-    // separate model bucket and must not replace the regular Codex limits.
-    let buckets = result.get("rateLimitsByLimitId").and_then(Value::as_object);
-    let regular = buckets
-        .and_then(|buckets| buckets.get("codex"))
-        .or_else(|| result.get("rateLimits"));
-    let mut limits = regular
-        .map(|bucket| windows(bucket, None))
-        .unwrap_or_default();
-
-    if let Some(buckets) = buckets {
-        for bucket in buckets.values().filter(|bucket| spark_bucket(bucket)) {
-            limits.extend(windows(bucket, Some("Spark")));
+    // The historical flat view normally mirrors a keyed snapshot. Give the
+    // keyed readings priority, filling in any missing windows or reset times.
+    let flat = &result["rateLimits"];
+    let mut buckets = BTreeMap::new();
+    if let Some(map) = result["rateLimitsByLimitId"].as_object() {
+        for (key, bucket) in map {
+            if bucket.is_object() {
+                buckets.insert(text(bucket, "limitId").unwrap_or(key), bucket);
+            }
+        }
+    }
+    let flat_id = text(flat, "limitId")
+        .or_else(|| buckets.contains_key("codex").then_some("codex"))
+        .or_else(|| {
+            buckets.iter().find_map(|(&id, &bucket)| {
+                // Older flat snapshots can omit the model identifiers.
+                let same_windows = ["primary", "secondary"]
+                    .iter()
+                    .all(|key| flat[key] == bucket[key]);
+                let metered = flat["primary"].is_object() || flat["secondary"].is_object();
+                (bucket == flat || (metered && same_windows)).then_some(id)
+            })
+        })
+        .unwrap_or("codex");
+    if flat.is_object() {
+        buckets.entry(flat_id).or_insert(flat);
+    }
+    let mut buckets: Vec<_> = buckets.into_iter().collect();
+    buckets.sort_by_key(|&(id, _)| id != "codex");
+    let names: Vec<_> = buckets
+        .iter()
+        .map(|&(id, bucket)| bucket_name(id, bucket))
+        .collect();
+    let mut limits = Vec::new();
+    let mut caps: Vec<(Value, usize)> = Vec::new();
+    for (&(id, bucket), name) in buckets.iter().zip(&names) {
+        let prefix = if id == "codex" {
+            String::new()
+        } else if names.iter().filter(|&n| n == name).count() > 1 {
+            format!("{name} ({id}) · ")
+        } else if name == "Spark" {
+            "Spark ".to_string()
+        } else {
+            format!("{name} · ")
+        };
+        let mirror = if id == flat_id { flat } else { &Value::Null };
+        for key in ["primary", "secondary"] {
+            if let Some(limit) = window(&bucket[key], &mirror[key], &prefix) {
+                limits.push(limit);
+            }
+        }
+        // Display an account-wide spend control only once if it is repeated.
+        let fallback = &mirror["individualLimit"];
+        let cap = bucket
+            .get("individualLimit")
+            .filter(|v| v["remainingPercent"].is_number())
+            .unwrap_or(fallback);
+        if let Some(remaining) = cap["remainingPercent"].as_f64() {
+            let resets_at =
+                parse_reset(&cap["resetsAt"]).or_else(|| parse_reset(&fallback["resetsAt"]));
+            let mut identity = cap.clone();
+            if let Some(fields) = identity.as_object_mut() {
+                fields.remove("resetsAt");
+            }
+            // A sparse copy of the same cap may supply the missing reset,
+            // but distinct reported reset times belong to separate periods.
+            if let Some((_, index)) = caps.iter().find(|(seen, index)| {
+                let previous = limits[*index].resets_at;
+                *seen == identity
+                    && (previous.is_none() || resets_at.is_none() || previous == resets_at)
+            }) {
+                let existing = &mut limits[*index];
+                existing.resets_at = existing.resets_at.or(resets_at);
+                continue;
+            }
+            caps.push((identity, limits.len()));
+            limits.push(Limit {
+                label: format!("{prefix}Spend limit"),
+                used_percent: 100.0 - remaining,
+                resets_at,
+            });
         }
     }
 
@@ -128,40 +196,55 @@ pub fn parse(response: &Value) -> Result<Vec<Limit>, String> {
     }
 }
 
-fn spark_bucket(bucket: &Value) -> bool {
-    bucket
-        .get("limitName")
-        .and_then(Value::as_str)
-        .is_some_and(|name| name.to_ascii_lowercase().contains("spark"))
-}
-
-fn windows(bucket: &Value, prefix: Option<&str>) -> Vec<Limit> {
-    ["primary", "secondary"]
-        .iter()
-        .filter_map(|key| window(bucket.get(key)?, prefix))
-        .collect()
-}
-
-/// Only `usedPercent` is guaranteed; the window length may be absent or null.
-fn window(window: &Value, prefix: Option<&str>) -> Option<Limit> {
-    let label = label(window.get("windowDurationMins").and_then(Value::as_u64));
+fn window(keyed: &Value, mirror: &Value, prefix: &str) -> Option<Limit> {
+    let value = if keyed["usedPercent"].is_number() {
+        keyed
+    } else {
+        mirror
+    };
+    let mirror_duration = mirror["windowDurationMins"].as_u64();
+    let duration = value["windowDurationMins"].as_u64().or(mirror_duration);
+    let mut resets_at = parse_reset(&value["resetsAt"]);
+    if resets_at.is_none() && (mirror_duration.is_none() || duration == mirror_duration) {
+        resets_at = parse_reset(&mirror["resetsAt"]);
+    }
     Some(Limit {
-        label: prefix.map_or(label.clone(), |prefix| format!("{prefix} {label}")),
-        used_percent: window.get("usedPercent")?.as_f64()?,
-        resets_at: reset_timestamp(window),
+        label: format!("{prefix}{}", label(duration)),
+        used_percent: value["usedPercent"].as_f64()?,
+        resets_at,
     })
 }
 
-fn reset_timestamp(window: &Value) -> Option<u64> {
-    window.get("resetsAt").and_then(Value::as_u64)
+fn text<'a>(bucket: &'a Value, key: &str) -> Option<&'a str> {
+    bucket
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn bucket_name(id: &str, bucket: &Value) -> String {
+    let name = text(bucket, "limitName").or_else(|| text(bucket, "normalModelSlug"));
+    if name.unwrap_or(id).to_ascii_lowercase().contains("spark") {
+        return "Spark".into();
+    }
+    if let Some(name) = name {
+        return name.to_owned();
+    }
+    let mut label = id.strip_prefix("codex_").unwrap_or(id).replace('_', " ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 fn label(minutes: Option<u64>) -> String {
     match minutes {
-        Some(300) => "5-hour".to_string(),
+        Some(1_440) => "Daily".to_string(),
         Some(10_080) => "Weekly".to_string(),
-        Some(minutes) => format!("{}-hour", minutes / 60),
-        None => "Usage window".to_string(),
+        Some(0) | None => "Usage window".to_string(),
+        Some(minutes) if minutes % 60 == 0 => format!("{}-hour", minutes / 60),
+        Some(minutes) => format!("{minutes}-minute"),
     }
 }
 

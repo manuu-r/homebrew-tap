@@ -1,346 +1,159 @@
 # Gauge
 
-A native macOS menu-bar app that combines agent quota, Calendar, and a small
-to-do list. It can also share that same cached dashboard with displays and desk
-robots that you explicitly pair.
-
-```sh
-$ gauge
-Codex 20%, Claude 43%
-```
-
-The number is the tightest window per provider, so `Claude 43%` means 43% of
-your most constrained limit remains.
-
-## Where the numbers come from
-
-| Provider | Source |
-| --- | --- |
-| Codex | `codex app-server --stdio`, JSON-RPC `account/rateLimits/read` |
-| Claude | `GET /api/oauth/usage`, the endpoint behind Claude Code's `/usage` screen |
-| Cursor | `GetCurrentPeriodUsage` on `api2.cursor.sh`, using the sign-in Cursor stored locally |
-
-Gauge is read-only. It reuses the OAuth token Claude Code stored at sign-in
-(macOS keychain or `~/.claude/.credentials.json`) and never writes, refreshes,
-or stores credentials. The token is passed to curl over stdin, so it never
-appears in `ps` output. If it has expired, start `claude` once.
-
-Gauge requires macOS, `codex` on `PATH`, and `curl`.
+Gauge shows remaining Codex, Claude and Cursor quotas in the macOS menu bar.
+Click Gauge to see when each limit resets and how many tokens Codex and
+Claude Code have used on this Mac. Optional hooks show requests that need
+your attention while you work in another app.
 
 ## Install
+
+Install the Homebrew release and open the app.
 
 ```sh
 brew install manuu-r/tap/gauge
 open "$(brew --prefix gauge)/Gauge.app"
 ```
 
-This repository doubles as the Homebrew tap.
-
-Upgrading? Run `brew update && brew upgrade manuu-r/tap/gauge`, then quit and
-reopen Gauge (or run `brew services restart gauge` if you use the service).
-To enable approval/question alerts, follow [Enable agent hooks](#enable-agent-hooks).
-
-## Usage
-
-```sh
-gauge                    # one-line summary
-gauge --json             # machine-readable snapshot
-gauge --tray             # menu bar utility
-gauge --stats            # token history and pending requests as JSON
-gauge --install-hooks    # connect agent attention events
-gauge --version          # print version
-```
-
-To build from source:
+The Homebrew release can lag behind this README. To run the current checkout,
+install Rust and build the app from the repository root. Quit any running
+copy of Gauge first.
 
 ```sh
 ./packaging/build-app.sh
 open dist/Gauge.app
 ```
 
-The command-line snapshot remains available as `gauge`, but it is not needed
-to run the menu-bar app or its accessory service.
+Sign in to the agents you use. Open **Settings** from the gear icon to
+switch off unused providers, change the quota refresh interval or turn on
+**Open at login**. Settings take effect immediately. The default quota
+refresh interval is two minutes.
 
-## Menu bar
+## Read your usage
 
-Gauge keeps the menu-bar title compact with Claude's hourly quota and the
-regular Codex quota. Click it to open a narrow native popover with the complete
-quota grid, Calendar, and to-dos. The popover automatically refreshes;
-**Refresh**, **Settings…**, and **Quit** stay inline at the top, and the bottom
-line names the paired accessory, or offers to pair one when there is none.
+Each quota row shows the percentage **remaining**, the local reset time and
+a countdown. **Not reported** means the provider omitted the reset time.
+Gauge checks for fresh quota just after the next reset, even if you use a
+longer refresh interval. The menu bar summarizes the regular Codex quota,
+Claude’s short window and Cursor’s included plan usage. Open Gauge for
+longer windows and separate model limits such as Codex Spark. **Refresh now**
+checks quotas, token history and pending requests. Hover over a token total
+to see its exact count.
 
+| Provider | Where Gauge reads quota | Local token history |
+| --- | --- | --- |
+| Codex | `account/rateLimits/read` through `codex app-server --stdio` | `~/.codex/sessions` and `~/.codex/archived_sessions` |
+| Claude | Claude Code’s existing sign-in and Anthropic’s `/api/oauth/usage` | `~/.claude/projects`, including subagent logs |
+| Cursor | Cursor’s existing sign-in and `GetCurrentPeriodUsage` | Quota only |
 
-## Token history and attention
+Gauge looks for the Codex CLI on `PATH` and in the usual Homebrew locations.
+If Claude’s sign-in has expired, start `claude` to refresh it. Run
+`gauge --json` to see provider errors alongside successful results.
 
-The popover shows **Today / Week / Month** token totals for each enabled agent.
-**Usage history & breakdown…** opens a native, scrollable window with exact
-input, output, and request counts for today, this calendar week (Monday
-onward), this calendar month, and all available history. Daily rows break usage
-down by provider and model, including reasoning tokens. Dates use this Mac's
-local timezone. `gauge --stats` exports the complete data as JSON, along with
-attention requests.
+### Token history
 
-Usage is read locally from Codex's `sessions` and `archived_sessions` folders
-and Claude Code's `projects` folder, including subagent logs. Cursor's plan
-quota is shown with the other providers; its token history is not. Gauge honors
-`CODEX_HOME` and `CLAUDE_CONFIG_DIR` when those variables are present in its
-launch environment. These are recorded tokens on this Mac, not account-wide
-billing totals: deleted logs, remote sessions without local logs, and activity
-in other Claude products are excluded.
+Under **Tokens**, **Today** starts at midnight, **Week** starts on Monday,
+and **Month** starts on the first day of the month. All three use your Mac’s
+local time. Provider quota windows can reset on a different schedule.
 
-Input counts new tokens only, and the total is input plus output. Cached
-context does not appear anywhere: an agent re-reads the whole conversation on
-every turn, and across a month of real transcripts those re-reads were 97% of
-the raw arithmetic — enough to turn tens of millions of tokens into more than a
-billion. Reasoning is a subset of output and is never added twice.
+Select **History ›** to open Activity. Choose a period, including **All Time**,
+to see input, output, response counts and usage by model. The chart shows
+the last 14 days. Gauge scans local logs in the background, then checks for
+changes every 15 seconds.
 
-The initial history scan runs in the background. Afterward Gauge checks for
-new token records every 15 seconds and reads appended data incrementally.
-It deduplicates Claude message/request IDs and modern Codex response IDs;
-older Codex logs use deltas between cumulative usage snapshots. Mirrored Codex
-quota updates do not count again. Transcript formats can change; unreadable
-records appear as read issues in the detail window. An incomplete final line
-is deferred until its newline arrives. Legacy logs without stable request IDs
-provide approximate request counts, and legacy forks with rewritten history
-may not be fully deduplicated.
+Totals count new input plus output. Reading cached context adds no new
+input. Reasoning tokens are included in output and counted once. Deleted
+logs and sessions without a local transcript are missing from these totals.
+Older logs without stable response IDs can yield approximate counts.
 
-### Enable agent hooks
+## Optional agent reviews
 
-Hooks are optional: quota and token history work without them. One setup
-installs all Gauge-supported attention hooks for **both Codex and Claude Code**.
-Cursor attention hooks are not included. No `sudo` or manual JSON edits are needed.
+Quota and token tracking work without hooks. To see permission requests and
+supported questions from Codex and Claude Code, open **Settings** and choose
+**Manage agent hooks…** under **Alerts and approvals**. One setup configures
+both agents.
 
-**With a click:** open the installed Gauge app, click its menu-bar title, then
-**Enable agent hooks…**. If hooks were set up before, click **Reinstall agent
-hooks…** instead; this repairs old executable paths and adds missing handlers
-for either agent. The button remains available even after setup.
+- **Alerts only** shows the requests in Gauge. Answer in the agent. Choosing
+  this mode again turns off tray approvals.
+- **Tray approvals** adds **Review…** to eligible live permission requests.
+  Check the session, working directory, tool and full input. **Approve once**
+  applies only to this invocation. **Use agent** is the default when you
+  press Return.
 
-**With Terminal:** after upgrading through Homebrew, paste:
+### Finish setup
 
-```sh
-"$(brew --prefix gauge)/bin/gauge" --install-hooks
-```
+1. Start a new `codex` session in Terminal. At the Codex prompt, enter
+   `/hooks`.
+2. Review the path to your Gauge executable and the `--hook codex` arguments.
+   Only the `PermissionRequest` handler in tray approval mode should also have
+   `--tray-approval`. Trust only the Gauge entries you recognize. Codex skips
+   untrusted hooks. Check `/hooks` again after changes.
+3. Restart Claude Code sessions to load the hooks. Keep Gauge running on the
+   same Mac as the agents.
 
-The usual `gauge --install-hooks` command works too; the explicit Homebrew path
-avoids accidentally running a development copy on your `PATH`. You can rerun
-setup without duplicating Gauge's handlers. Setup is opt-in, not run by `brew upgrade`.
+Gauge checks notices every half second. When a request appears, click the
+menu-bar badge and select **Open ›** to see all pending requests. **Dismiss**
+hides a notice locally without answering it. Requests clear on matching
+completion events, new prompts or session endings. A notice can remain
+until a tool finishes. Abandoned notices expire after an hour.
 
-**Finish setup:**
+A live permission hook can wait up to 25 seconds. The review window closes
+when the hook stops waiting. If time runs out, Gauge is closed, or the request
+needs a text answer, respond in the original agent. Large or ambiguous
+requests also stay with the agent. Ordinary questions written in chat do
+not trigger a hook.
 
-1. Open Terminal and run `codex` to start a new Codex CLI session.
-2. **At the Codex prompt**, type `/hooks` and press Return. This is a Codex
-   slash command, not a command to run at your normal shell prompt.
-3. In the hook browser, review entries that run your installed Gauge executable
-   with `--hook codex`. For Homebrew, the path normally contains
-   `/opt/gauge/Gauge.app/Contents/MacOS/gauge`. Use the browser's trust action
-   for each Gauge entry you approve; you do not need to trust unrelated hooks.
-4. Open `/hooks` again and check that Gauge entries no longer need review.
-   **Installed is not the same as trusted:** Codex skips untrusted hooks.
-   If setup changes a hook definition later, review and trust that entry again.
-   These steps follow the [official hook trust guide](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
-5. Restart your Claude Code sessions to load their installed hooks.
-6. Keep Gauge running. When a supported approval or input request occurs,
-   look for **● N need attention** in the menu bar; respond in the agent itself.
+### Manage hooks
 
-Trusting a Gauge hook permits its notification command to run. It does **not**
-approve the agent's requested tools or actions on your behalf. Gauge cannot
-grant hook trust for you. If `/hooks` is unavailable, update Codex CLI; if an
-organization policy blocks user hooks, ask your administrator rather than
-disabling that policy.
+Setup saves timestamped backups beside existing `~/.codex/hooks.json` and
+`~/.claude/settings.json` files and preserves other handlers. Gauge honors
+`CODEX_HOME` and `CLAUDE_CONFIG_DIR` for hooks and transcripts when set in its
+launch environment. Rerun setup after moving the app or switching between
+source and Homebrew builds. Use the same build for the menu bar and hooks.
 
-Setup adds Gauge's command hooks to `~/.codex/hooks.json` and
-`~/.claude/settings.json`, preserving other settings and hooks and saving
-timestamped `*.gauge-backup-*` files alongside them. Custom `CODEX_HOME` and
-`CLAUDE_CONFIG_DIR` locations are respected when set in the setup process;
-use Terminal with the same environment as your agents for custom locations.
-Homebrew setups save a stable `opt/gauge` path that survives upgrades.
-Run setup again after moving a standalone app or to migrate an older setup.
+Switching a provider off hides its requests and stops Gauge from checking
+its quota or reading its transcripts. The installed hooks remain in place.
+To uninstall them, remove only the Gauge commands with `--hook codex` or
+`--hook claude` from the two agent files, including any with `--tray-approval`.
 
-**No alerts?** Check that the provider is enabled in Gauge Settings, restart
-the agent, and check Codex's `/hooks` trust status. Older agent versions that
-do not support these events need an update. Run the setup command in Terminal
-to see configuration errors; invalid JSON is reported rather than overwritten.
-Hooks must execute on the same Mac as Gauge, not in a remote/container session.
-The reinstall button means configuration was detected, not that trust or event
-delivery has been verified. See the official [Codex hook trust guide](https://learn.chatgpt.com/docs/hooks)
-and [Claude hook documentation](https://code.claude.com/docs/en/hooks).
+For troubleshooting, see the [Codex hook trust guide](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks),
+[Claude Code hooks](https://code.claude.com/docs/en/hooks) and
+[Gauge’s data handling notes](SECURITY.md).
 
-When an agent requests approval or calls a supported user-input tool, the
-menu bar gains a **● N need attention** badge. The popover previews the latest
-requests; **Details…** shows every request, its project, session ID, and text.
-Respond in the original agent session. Hook events are checked every two
-seconds, independently of the token history scan. Existing quota refreshes
-can temporarily delay the UI while the provider is being contacted.
-
-Gauge listens to `PermissionRequest` and to `PreToolUse` for Claude's
-`AskUserQuestion` / `ExitPlanMode` and Codex's `request_user_input` tools.
-The installer uses a conservative Claude hook set; newer MCP elicitation and
-permission-denial events are not installed. Requests clear on a matching
-tool completion/failure, a new user prompt, or session/turn termination.
-An approval may stay visible while its approved tool is still running.
-Asynchronous questions clear on the next user prompt or turn termination.
-Ordinary questions written only in assistant prose are not inferred from text.
-Sessions killed without a final hook can leave a stale entry; entries expire
-after 24 hours. Hooks must run in the agent host to observe it—this does not
-scrape hidden tabs or read prompts from unrelated apps.
-
-Events are stored with owner-only permissions in Gauge's Application Support
-`attention` folder. The handler emits no approval decisions and always allows
-the normal agent approval flow to continue. Turning off a provider hides its
-stats and requests and stops reading its transcripts; installed hooks remain
-in the agent configuration. To uninstall monitoring, remove the handler entries
-whose commands end in `gauge' --hook codex` or `gauge' --hook claude` from those
-two hook files, preserving any other handlers. Token and attention details are
-local to Gauge and are not added to the accessory dashboard protocol.
-
-Integration references: [Codex hooks](https://learn.chatgpt.com/docs/hooks)
-and [Claude Code hooks](https://code.claude.com/docs/en/hooks).
-
-## Settings
-
-**Settings…** opens a single window. Every control is a switch on one visible
-fact, applied the moment it is set — there is no Apply button and no second
-level to go looking in.
-
-| Section | Controls |
-| --- | --- |
-| Updates | How often Gauge refreshes; Open at login |
-| Show | Codex quota, Claude quota, Cursor quota, next calendar event, today's tasks |
-| Accessories | Share this dashboard; every paired device, with Forget; Pair Accessory… |
-
-Switching a provider off removes it from the menu bar, the popover, and every
-paired accessory, and stops Gauge contacting it at all. Open at login writes a
-plain LaunchAgent at `~/Library/LaunchAgents/dev.gauge.tray.plist`; removing the
-switch removes the file.
-
-Homebrew installations use the stable `opt/gauge` executable path for login
-items and attention hooks so they survive upgrades. If you enabled either
-feature in a development build before 0.2.0, toggle Open at login off and on
-and reinstall the hooks from the installed Homebrew app to replace old paths.
-
-Settings are stored at `~/Library/Application Support/Gauge/config.json`.
-The window covers everything except the fields it deliberately leaves to the
-file — which calendars to include, and the accessory port and service name.
-Open it with **Configuration file…** in the settings window, or with:
+## Command line
 
 ```sh
-gauge --settings
+gauge                    # One-line summary of remaining quota
+gauge --json             # Quota windows, reset times and errors
+gauge --tray             # Start the menu-bar app
+gauge --stats            # Local token history and pending requests as JSON
+gauge --settings         # Open the settings file in an editor
+gauge --install-hooks    # Set up both agents in Alerts only mode
+gauge --version          # Print the version
 ```
 
-```json
-{
-  "refresh_seconds": 120,
-  "providers": { "codex": true, "claude": true, "cursor": true },
-  "calendar": {
-    "enabled": true,
-    "calendar_names": [],
-    "max_events": 1,
-    "look_ahead_hours": 24
-  },
-  "tasks": { "enabled": true },
-  "todos": [
-    { "title": "Review pull request", "completed": false },
-    { "title": "Send invoice", "completed": false }
-  ],
-  "accessories": {
-    "enabled": false,
-    "port": 45831,
-    "display_name": "Gauge on this Mac"
-  }
-}
-```
+For a source build, use `./target/release/gauge` in place of `gauge`.
+To install hooks for the app bundle, use its **Settings** window so that
+the hook paths match the running app.
 
-Calendar data is read through macOS EventKit, so it uses the accounts already
-configured in the Calendar app (iCloud, Google, Outlook/Exchange, CalDAV, and
-so on). Gauge asks macOS for Calendar permission the first time it needs it.
-An empty `calendar_names` array includes every available calendar; otherwise
-list the exact Calendar-app names to show only those calendars.
+The one-line summary reports the lowest remaining percentage across each
+provider’s main quota windows. In `--json`, each entry in `providers[].limits[]`
+has a `label`, `used_percent`, `remaining_percent` and `resets_at`. The reset
+time is a Unix timestamp in seconds, or `null` if unknown.
 
-To-dos live in the same settings file; click **+ Add to-do…** for a focused
-one-field editor, click a task to toggle its strikethrough, or use the adjacent
-**Edit** and **×** controls.
+In `--stats`, `tokens.providers` contains period totals and `tokens.daily`
+breaks usage down by date, provider and model. Check `attention.requests`
+for sensitive text before sharing this output.
 
-## Accessories
+## Startup and updates
 
-Gauge is a generic dashboard host rather than a Bunty controller. Put a
-compatible device in pairing mode and click **Pair Accessory…**. Gauge uses the
-Mac's current Wi-Fi name and saved password when available; a fallback Wi-Fi
-form appears only when macOS cannot provide them. On first use, macOS may ask
-for Location access to reveal the current network name and for Keychain access
-to its password. Gauge does not request or read physical location data.
+**Open at login** manages `~/Library/LaunchAgents/dev.gauge.tray.plist`.
+Homebrew users can use `brew services start gauge` instead. Choose one
+startup method to avoid running two copies. Use `brew services stop gauge`
+to disable the service.
 
-Gauge then lists every accessory it can hear, nearest first, and connects to the
-one that is chosen — never to whatever answered first. Paired devices stay
-visible in Settings with what each one is and when it last read the dashboard,
-and **Forget** revokes its credential.
-
-Pairing over Bluetooth is authenticated with Secure Connections numeric
-comparison, and the accessory bonds for that session. macOS will not finish
-the encrypted read without the bond: both confirmation screens can succeed
-and Gauge still times out. If confirmation repeatedly fails, open **System
-Settings > Bluetooth**, identify and **Forget** only the accessory you are
-pairing, put it back in pairing mode, and retry. Gauge never removes system
-Bluetooth pairings automatically: multiple devices can share the same name.
-
-Gauge scans for the standard pairing service and reads the device's protected
-identity. macOS and the accessory then show the same Bluetooth Secure
-Connections number. The accessory decides how its user confirms or rejects
-that number—buttons, touch, taps, and other local controls do not leak into
-Gauge. Wi-Fi and Gauge credentials cross Bluetooth only after both sides
-confirm the standard authenticated link.
-
-Each accessory supplies its stable ID, name, kind, firmware version, and
-capabilities. After commissioning, it finds Gauge through Bonjour
-(`_gauge._tcp`) and reads `/v1/dashboard` with its own random 256-bit bearer
-credential. Gauge stores that credential in macOS Keychain. Devices may render
-or cache any supported dashboard sections and must ignore unknown fields.
-
-Gauge starts and advertises the runtime service automatically after pairing
-while the app is open. There is no server command to run. The vendor-neutral
-wire contract and conformance fixtures are in
-[docs/accessory-protocol.md](docs/accessory-protocol.md).
-
-### Use an edge device
-
-[`firmware/esp32`](firmware/esp32) turns a classic ESP32 devkit and a 240x320
-ST7789 panel into a paired Gauge display. It shows one page per quota group,
-then Calendar and to-dos, and follows Gauge's settings: providers switched off
-here disappear there, and it refreshes on Gauge's interval.
-
-1. Flash it: `cd firmware/esp32 && pio run -e display -t upload`. The panel
-   shows **PAIR** and a name such as `Gauge Display a1b2`.
-2. Keep the Mac on the Wi-Fi network the display should join (2.4 GHz for an
-   ESP32), with the display nearby.
-3. Click **Pair Accessory…** in Gauge and choose the display.
-4. Confirm the Bluetooth number on the Mac and press **BOOT** on the board.
-5. The display joins Wi-Fi, restarts, and starts showing the dashboard. It
-   appears under **Settings… › Accessories** once it has read it.
-
-Keep Gauge open: displays read the Mac's snapshot and never contact providers.
-The last snapshot is cached on the device and marked stale while Gauge is
-unreachable. To unpair, hold **BOOT** for five seconds, or click **Forget** in
-Settings; the display notices at its next refresh. Either way it returns to
-pairing mode. Wiring, screens, and
-troubleshooting are in [firmware/esp32/README.md](firmware/esp32/README.md).
-
-Token history and attention alerts are not sent to accessories.
-
-To build your own device, implement
-[docs/accessory-protocol.md](docs/accessory-protocol.md) and test against its
-fixtures. Bunty, an ESP32-S3 desk robot in the separate `bunty` repository, is
-a larger implementation; its animations, audio, tap gestures, and voice gateway
-are Bunty features, not protocol requirements.
-
-## Run at login
-
-Installing does not start it automatically. To run it at login:
-
-```sh
-brew services start gauge
-```
-
-Quitting from the menu stays quit; launchd only relaunches it after a crash.
-`brew services stop gauge` disables it entirely.
+To upgrade, run `brew update && brew upgrade manuu-r/tap/gauge` and reopen
+Gauge, or run `brew services restart gauge` if using the service. Settings
+live at `~/Library/Application Support/Gauge/config.json`.
 
 ## Tests
 
@@ -348,10 +161,4 @@ Quitting from the menu stays quit; launchd only relaunches it after a crash.
 cargo test
 cargo clippy --all-targets -- -D warnings
 ./packaging/build-app.sh
-
-cd firmware/esp32
-pio run -e display
-cd test/host && ./run.sh
 ```
-
-Keep changes focused and document any parsing assumptions changed in a PR.

@@ -1,4 +1,4 @@
-//! The menu-bar popover: what is left, what needs you, what is next.
+//! The menu-bar popover: remaining quota, reset times, and token totals.
 //!
 //! Content is laid out top-down in a flipped view, so the panel measures itself
 //! as it is built. There is no separate height formula to drift out of sync.
@@ -7,33 +7,30 @@ use std::cell::{Cell, RefCell};
 
 use objc2::{define_class, msg_send, rc::Retained, runtime::AnyObject, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControl, NSFont, NSImage, NSImageSymbolConfiguration, NSLineBreakMode,
-    NSPopover, NSPopoverBehavior, NSScreen, NSScrollView, NSTextAlignment, NSTextField,
-    NSViewController,
+    NSButton, NSColor, NSImage, NSImageSymbolConfiguration, NSPopover, NSPopoverBehavior, NSScreen,
+    NSScrollView, NSTextAlignment, NSTextField, NSViewController,
 };
 use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
 };
 use tray_icon::TrayIcon;
 
-use gauge::{activity::compact, now_seconds, reset_label};
+use gauge::{activity::compact, now_seconds, reset_clock, reset_label, Meter};
 
 use crate::{
+    approvals,
     canvas::{self, FlippedView, MEDIUM, REGULAR, SEMIBOLD},
-    format_time_range, post_action, AppAction, TraySnapshot,
+    post_action, review_ui, AppAction, TraySnapshot,
 };
 
-const WIDTH: f64 = 340.0;
-const PAD: f64 = 16.0;
+const WIDTH: f64 = 392.0;
+const PAD: f64 = 18.0;
 const CONTENT: f64 = WIDTH - PAD * 2.0;
 const SECTION_GAP: f64 = 14.0;
-const METER_LABEL: f64 = 58.0;
-const METER_PERCENT: f64 = 42.0;
-const METER_RESET: f64 = 72.0;
-const METER_BAR: f64 = CONTENT - METER_LABEL - METER_PERCENT - METER_RESET - 24.0;
-const TOKEN_COLUMN: f64 = 60.0;
-const EDIT_TAG_BASE: isize = -1_000;
-const DELETE_TAG_BASE: isize = -2_000;
+const METER_WIDTH: f64 = 204.0;
+const RESET_X: f64 = PAD + METER_WIDTH + 16.0;
+const RESET_WIDTH: f64 = WIDTH - PAD - RESET_X;
+const TOKEN_COLUMN: f64 = 76.0;
 const MAX_REQUESTS: usize = 3;
 define_class!(
     #[unsafe(super = NSObject)]
@@ -48,11 +45,6 @@ define_class!(
             post_action(AppAction::Activity);
         }
 
-        #[unsafe(method(installHooks:))]
-        fn install_hooks(&self, _: &AnyObject) {
-            post_action(AppAction::InstallHooks);
-        }
-
         #[unsafe(method(refresh:))]
         fn refresh(&self, _: &AnyObject) {
             post_action(AppAction::Refresh);
@@ -63,40 +55,9 @@ define_class!(
             post_action(AppAction::Settings);
         }
 
-        #[unsafe(method(pairAccessory:))]
-        fn pair_accessory(&self, _: &AnyObject) {
-            post_action(AppAction::PairAccessory);
-        }
-
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
             post_action(AppAction::Quit);
-        }
-
-        #[unsafe(method(todo:))]
-        fn todo(&self, sender: &NSControl) {
-            if let Ok(index) = usize::try_from(sender.tag()) {
-                post_action(AppAction::ToggleTodo(index));
-            }
-        }
-
-        #[unsafe(method(editTodo:))]
-        fn edit_todo(&self, sender: &NSControl) {
-            if let Some(index) = task_index(sender.tag(), EDIT_TAG_BASE) {
-                post_action(AppAction::EditTodo(index));
-            }
-        }
-
-        #[unsafe(method(deleteTodo:))]
-        fn delete_todo(&self, sender: &NSControl) {
-            if let Some(index) = task_index(sender.tag(), DELETE_TAG_BASE) {
-                post_action(AppAction::DeleteTodo(index));
-            }
-        }
-
-        #[unsafe(method(addTodo:))]
-        fn add_todo(&self, _: &AnyObject) {
-            post_action(AppAction::AddTodo);
         }
     }
 );
@@ -108,10 +69,6 @@ impl PopoverTarget {
     }
 }
 
-fn task_index(tag: isize, base: isize) -> Option<usize> {
-    (tag <= base).then_some((base - tag) as usize)
-}
-
 pub struct PopoverUi {
     popover: Retained<NSPopover>,
     scroll: RefCell<Option<Retained<NSScrollView>>>,
@@ -120,19 +77,17 @@ pub struct PopoverUi {
 }
 
 impl PopoverUi {
-    pub fn new(snapshot: &TraySnapshot) -> Self {
+    pub fn new() -> Self {
         let mtm = MainThreadMarker::new().expect("popover must be built on the main thread");
         let popover = NSPopover::new(mtm);
         // This lets a click update the content without AppKit dismissing the
         // dashboard, while the menu-bar icon remains the explicit toggle.
         popover.setBehavior(NSPopoverBehavior::ApplicationDefined);
-        let ui = Self {
+        Self {
             popover,
             scroll: RefCell::new(None),
             target: PopoverTarget::new(mtm),
-        };
-        ui.render(snapshot);
-        ui
+        }
     }
 
     pub fn toggle(&self, tray: &TrayIcon, snapshot: &TraySnapshot) {
@@ -140,7 +95,9 @@ impl PopoverUi {
             self.popover.close();
             return;
         }
-        self.render(snapshot);
+        // A new opening starts with quota and any pending agent review.
+        self.scroll.borrow_mut().take();
+        self.redraw(snapshot);
         let mtm = MainThreadMarker::new().expect("tray clicks arrive on the main thread");
         let status_item = tray.ns_status_item().expect("macOS tray status item");
         let button = status_item.button(mtm).expect("macOS tray status button");
@@ -151,10 +108,13 @@ impl PopoverUi {
         );
     }
 
+    pub fn is_shown(&self) -> bool {
+        self.popover.isShown()
+    }
+
     pub fn dismiss(&self) {
         if self.popover.isShown() {
-            // `close` normally animates. The external native editor must not
-            // be created until the popover has left the screen.
+            // Finish closing before presenting a new window or modal.
             self.popover.setAnimates(false);
             self.popover.close();
             self.popover.setAnimates(true);
@@ -162,6 +122,13 @@ impl PopoverUi {
     }
 
     pub fn render(&self, snapshot: &TraySnapshot) {
+        // Opening always takes a fresh snapshot, so skip hidden updates.
+        if self.popover.isShown() {
+            self.redraw(snapshot);
+        }
+    }
+
+    fn redraw(&self, snapshot: &TraySnapshot) {
         let mtm = MainThreadMarker::new().expect("popover must be rendered on the main thread");
         // Replacing visible popover content normally cross-fades the old and
         // new layouts, which looked like a flickering expand effect.
@@ -245,24 +212,15 @@ impl<'a> Panel<'a> {
     fn build(&self, snapshot: &TraySnapshot) {
         self.header(snapshot);
         self.attention(snapshot);
-        self.link(
-            "bell",
-            hooks_button_label(snapshot.hooks_installed),
-            sel!(installHooks:),
-        );
-        self.advance(SECTION_GAP);
         self.quota(snapshot);
-        self.tokens(snapshot);
-        if snapshot.calendar_enabled {
+        if !snapshot.monitoring.ready
+            || !snapshot.monitoring.tokens.providers.is_empty()
+            || !snapshot.meters.is_empty()
+            || !snapshot.quota_errors.is_empty()
+        {
             self.separator();
-            self.calendar(snapshot);
+            self.tokens(snapshot);
         }
-        if snapshot.tasks_enabled {
-            self.separator();
-            self.tasks(snapshot);
-        }
-        self.separator();
-        self.accessory(snapshot);
     }
 
     // ------------------------------------------------------------ sections --
@@ -279,10 +237,15 @@ impl<'a> Panel<'a> {
             &NSColor::labelColor(),
         );
         self.text(
-            &updated_label(snapshot.updated_at, now_seconds()),
+            &refresh_label(
+                snapshot.refreshing,
+                snapshot.meters.is_empty() && !snapshot.quota_errors.is_empty(),
+                snapshot.updated_at,
+                now_seconds(),
+            ),
             PAD,
             y + 17.0,
-            180.0,
+            220.0,
             11.0,
             REGULAR,
             &NSColor::secondaryLabelColor(),
@@ -302,15 +265,13 @@ impl<'a> Panel<'a> {
                 22.0,
                 14.0,
                 action,
-                -1,
                 &NSColor::secondaryLabelColor(),
             );
         }
         self.advance(34.0 + SECTION_GAP);
+        self.separator();
     }
 
-    /// Only speaks when something needs a person. An agent waiting on you is
-    /// the one thing here worth colour.
     fn attention(&self, snapshot: &TraySnapshot) {
         let requests = &snapshot.monitoring.attention.requests;
         if requests.is_empty() {
@@ -333,7 +294,7 @@ impl<'a> Panel<'a> {
         self.dot(PAD + 2.0, top + 11.0, &orange);
         let title = match requests.len() {
             1 => "An agent needs you".to_string(),
-            count => format!("{count} agents need you"),
+            count => format!("{count} requests need you"),
         };
         self.text(
             &title,
@@ -355,7 +316,17 @@ impl<'a> Panel<'a> {
         )
         .setAlignment(NSTextAlignment::Right);
 
+        self.overlay(
+            PAD - 6.0,
+            top,
+            CONTENT + 12.0,
+            28.0,
+            sel!(activity:),
+            "Show everything that needs you",
+        );
+
         let mut y = top + 28.0;
+        let message_width = CONTENT - 14.0 - review_ui::ACTION_WIDTH - 4.0;
         for request in requests.iter().take(shown) {
             let project = std::path::Path::new(&request.project)
                 .file_name()
@@ -365,7 +336,7 @@ impl<'a> Panel<'a> {
                 &format!("{} · {project}", request.provider),
                 PAD + 14.0,
                 y,
-                CONTENT - 14.0,
+                message_width,
                 11.0,
                 REGULAR,
                 &NSColor::secondaryLabelColor(),
@@ -374,10 +345,17 @@ impl<'a> Panel<'a> {
                 &request.message,
                 PAD + 14.0,
                 y + 15.0,
-                CONTENT - 14.0,
+                message_width,
                 12.0,
                 REGULAR,
                 &NSColor::labelColor(),
+            );
+            review_ui::request_button(
+                &self.view,
+                &request.id,
+                approvals::is_live(&request.id),
+                WIDTH - PAD,
+                y + 2.0,
             );
             y += 36.0;
         }
@@ -392,12 +370,12 @@ impl<'a> Panel<'a> {
                 &NSColor::secondaryLabelColor(),
             );
         }
-        // The whole card is the target; a person should not have to aim.
+        // Leave each request button outside the Activity click target.
         self.overlay(
             PAD - 6.0,
-            top,
-            CONTENT + 12.0,
-            height,
+            top + 28.0,
+            CONTENT + 6.0 - review_ui::ACTION_WIDTH,
+            height - 28.0,
             sel!(activity:),
             "Show everything that needs you",
         );
@@ -405,38 +383,82 @@ impl<'a> Panel<'a> {
     }
 
     fn quota(&self, snapshot: &TraySnapshot) {
-        if snapshot.meters.is_empty() {
+        let now = now_seconds();
+        for group in &snapshot.meters {
+            let provider = group.provider.split_whitespace().next().unwrap_or_default();
+            let tint = canvas::provider_color(provider);
+            let top = self.y.get();
+            self.dot(PAD + 2.0, top + 5.0, &tint);
             self.text(
-                "Quota unavailable",
+                &group.provider,
+                PAD + 14.0,
+                top,
+                CONTENT - 78.0,
+                13.0,
+                SEMIBOLD,
+                &NSColor::labelColor(),
+            );
+            self.text(
+                "Resets",
+                RESET_X,
+                top + 1.0,
+                RESET_WIDTH,
+                11.0,
+                MEDIUM,
+                &NSColor::secondaryLabelColor(),
+            )
+            .setAlignment(NSTextAlignment::Right);
+            self.advance(24.0);
+            for meter in &group.meters {
+                self.meter(meter, now, &tint);
+            }
+            self.advance(4.0);
+        }
+
+        let mut messages = Vec::new();
+        if snapshot.settings_error {
+            messages.push("Couldn’t read settings. Using defaults.".into());
+        }
+        if snapshot.updated_at != 0 {
+            messages.extend(snapshot.quota_errors.iter().map(|error| quota_issue(error)));
+        }
+        if snapshot.meters.is_empty() && messages.is_empty() {
+            messages.push(
+                if snapshot.refreshing {
+                    "Checking quotas…"
+                } else {
+                    "Enable a provider in Settings to see your usage."
+                }
+                .into(),
+            );
+        }
+        if !messages.is_empty() {
+            let h = canvas::paragraph(
+                &self.view,
+                &messages.join("  ·  "),
                 PAD,
                 self.y.get(),
                 CONTENT,
                 12.0,
-                REGULAR,
                 &NSColor::secondaryLabelColor(),
             );
-            self.advance(20.0 + SECTION_GAP);
-            return;
+            self.advance(h + SECTION_GAP);
         }
-        let now = now_seconds();
-        for group in &snapshot.meters {
-            self.section_title(group.provider);
-            for meter in &group.meters {
-                self.meter(
-                    &meter.label,
-                    meter.remaining_percent,
-                    &reset_label(meter.resets_at, now),
-                );
-            }
-            self.advance(8.0);
-        }
-        self.advance(SECTION_GAP - 8.0);
     }
 
     fn tokens(&self, snapshot: &TraySnapshot) {
         let monitoring = &snapshot.monitoring;
         let top = self.y.get();
-        self.section_title("Tokens");
+        self.text(
+            "Tokens",
+            PAD,
+            top,
+            120.0,
+            13.0,
+            SEMIBOLD,
+            &NSColor::labelColor(),
+        );
+        self.advance(22.0);
         self.text(
             "History ›",
             WIDTH - PAD - 80.0,
@@ -456,9 +478,10 @@ impl<'a> Panel<'a> {
             "Usage history and breakdown",
         );
 
-        if !monitoring.ready || monitoring.tokens.providers.is_empty() {
+        let rows = &monitoring.tokens.providers;
+        if !monitoring.ready || rows.is_empty() {
             let message = if monitoring.ready {
-                "No sessions yet"
+                "Enable Codex or Claude in Settings to see token history."
             } else {
                 "Reading session history…"
             };
@@ -471,7 +494,7 @@ impl<'a> Panel<'a> {
                 REGULAR,
                 &NSColor::secondaryLabelColor(),
             );
-            self.advance(20.0 + SECTION_GAP);
+            self.advance(20.0);
             return;
         }
 
@@ -484,20 +507,20 @@ impl<'a> Panel<'a> {
                 y,
                 11.0,
                 REGULAR,
-                &NSColor::tertiaryLabelColor(),
+                &NSColor::secondaryLabelColor(),
             );
         }
         self.advance(17.0);
-        for provider in monitoring
-            .tokens
-            .providers
-            .iter()
-            .filter(|provider| provider.provider != "Cursor")
-        {
+        for provider in rows {
             let y = self.y.get();
+            self.dot(
+                PAD + 2.0,
+                y + 5.0,
+                &canvas::provider_color(&provider.provider),
+            );
             self.text(
                 &provider.provider,
-                PAD,
+                PAD + 14.0,
                 y,
                 90.0,
                 12.0,
@@ -513,295 +536,108 @@ impl<'a> Panel<'a> {
                     12.0,
                     MEDIUM,
                     &NSColor::labelColor(),
-                );
+                )
+                .setToolTip(Some(&NSString::from_str(&format!(
+                    "{} tokens",
+                    canvas::group_digits(period.tokens.total())
+                ))));
             }
-            self.advance(19.0);
+            self.advance(21.0);
         }
-        self.advance(SECTION_GAP - 4.0);
     }
 
-    fn calendar(&self, snapshot: &TraySnapshot) {
+    fn meter(&self, meter: &Meter, now: u64, tint: &NSColor) {
         let y = self.y.get();
-        self.symbol(
-            "calendar",
+        let remaining = meter.remaining_percent;
+        let secondary = NSColor::secondaryLabelColor();
+        self.text(
+            &meter.label,
             PAD,
-            y - 1.0,
-            16.0,
-            &NSColor::secondaryLabelColor(),
+            y,
+            METER_WIDTH - 66.0,
+            12.0,
+            REGULAR,
+            &NSColor::labelColor(),
         );
-        let (title, when, muted) = if let Some(error) = &snapshot.calendar_error {
-            (error.clone(), String::new(), true)
-        } else if let Some(event) = snapshot.calendar_events.first() {
-            let when = if event.all_day {
-                "All day".into()
-            } else {
-                format_time_range(event.starts_at, event.ends_at)
-            };
-            (event.title.clone(), when, false)
-        } else {
-            ("No upcoming events".into(), String::new(), true)
-        };
-        let color = if muted {
-            NSColor::secondaryLabelColor()
+        let percent_color = if remaining <= 10 {
+            NSColor::systemRedColor()
         } else {
             NSColor::labelColor()
         };
-        let when_width = if when.is_empty() { 0.0 } else { 90.0 };
-        self.text(
-            &title,
-            PAD + 24.0,
+        canvas::number(
+            &self.view,
+            &format!("{remaining}% left"),
+            PAD + METER_WIDTH - 66.0,
             y,
-            CONTENT - 24.0 - when_width,
-            12.0,
-            REGULAR,
-            &color,
-        );
-        if !when.is_empty() {
-            self.number(
-                &when,
-                WIDTH - PAD - when_width,
-                y,
-                12.0,
-                REGULAR,
-                &NSColor::secondaryLabelColor(),
-            )
-            .setFrameSize(NSSize::new(when_width, 16.0));
-        }
-        self.advance(20.0 + SECTION_GAP - 4.0);
-    }
-
-    fn tasks(&self, snapshot: &TraySnapshot) {
-        let top = self.y.get();
-        self.section_title("Today");
-        self.icon(
-            "plus",
-            "Add a to-do",
-            WIDTH - PAD - 20.0,
-            top - 3.0,
-            20.0,
-            13.0,
-            sel!(addTodo:),
-            -1,
-            &NSColor::secondaryLabelColor(),
-        );
-
-        if snapshot.todos.is_empty() {
-            self.plain_button(
-                "Add a to-do…",
-                PAD,
-                self.y.get(),
-                CONTENT,
-                sel!(addTodo:),
-                -1,
-                &NSColor::secondaryLabelColor(),
-            );
-            self.advance(22.0 + SECTION_GAP - 4.0);
-            return;
-        }
-
-        for (index, title, completed) in &snapshot.todos {
-            let y = self.y.get();
-            let tag = *index as isize;
-            let (symbol, tint) = if *completed {
-                ("checkmark.circle.fill", NSColor::controlAccentColor())
-            } else {
-                ("circle", NSColor::tertiaryLabelColor())
-            };
-            self.icon(
-                symbol,
-                "Mark done",
-                PAD - 2.0,
-                y - 1.0,
-                20.0,
-                15.0,
-                sel!(todo:),
-                tag,
-                &tint,
-            );
-            let text_color = if *completed {
-                NSColor::tertiaryLabelColor()
-            } else {
-                NSColor::labelColor()
-            };
-            self.plain_button(
-                title,
-                PAD + 24.0,
-                y - 1.0,
-                CONTENT - 24.0 - 50.0,
-                sel!(todo:),
-                tag,
-                &text_color,
-            );
-            self.icon(
-                "pencil",
-                "Edit",
-                WIDTH - PAD - 44.0,
-                y - 1.0,
-                20.0,
-                11.0,
-                sel!(editTodo:),
-                EDIT_TAG_BASE - tag,
-                &NSColor::tertiaryLabelColor(),
-            );
-            self.icon(
-                "xmark",
-                "Delete",
-                WIDTH - PAD - 20.0,
-                y - 1.0,
-                20.0,
-                10.0,
-                sel!(deleteTodo:),
-                DELETE_TAG_BASE - tag,
-                &NSColor::tertiaryLabelColor(),
-            );
-            self.advance(24.0);
-        }
-        self.advance(SECTION_GAP - 8.0);
-    }
-
-    fn accessory(&self, snapshot: &TraySnapshot) {
-        let y = self.y.get();
-        if !snapshot.accessory_paired {
-            self.link(
-                "plus.circle",
-                &snapshot.accessory_line,
-                sel!(pairAccessory:),
-            );
-            return;
-        }
-        self.symbol("display", PAD, y, 16.0, &NSColor::secondaryLabelColor());
-        self.text(
-            &snapshot.accessory_line,
-            PAD + 24.0,
-            y,
-            CONTENT - 130.0,
-            12.0,
-            REGULAR,
-            &NSColor::labelColor(),
-        );
-        let (status, color) = if snapshot.accessory_connected {
-            ("Connected", NSColor::systemGreenColor())
-        } else {
-            ("Not connected", NSColor::tertiaryLabelColor())
-        };
-        self.dot(WIDTH - PAD - 96.0, y + 5.0, &color);
-        self.text(
-            status,
-            WIDTH - PAD - 86.0,
-            y + 1.0,
-            86.0,
-            11.0,
-            REGULAR,
-            &NSColor::secondaryLabelColor(),
-        )
-        .setAlignment(NSTextAlignment::Right);
-        self.overlay(
-            PAD - 4.0,
-            y - 3.0,
-            CONTENT + 8.0,
-            22.0,
-            sel!(settings:),
-            "Accessory settings",
-        );
-        self.advance(20.0);
-    }
-
-    // ---------------------------------------------------------- components --
-
-    fn section_title(&self, title: &str) {
-        self.text(
-            title,
-            PAD,
-            self.y.get(),
-            CONTENT,
-            12.0,
-            SEMIBOLD,
-            &NSColor::labelColor(),
-        );
-        self.advance(21.0);
-    }
-
-    /// Remaining quota as a capsule that empties. It stays the accent colour
-    /// until running low actually matters.
-    fn meter(&self, label: &str, remaining: u64, reset: &str) {
-        let y = self.y.get();
-        self.text(
-            label,
-            PAD,
-            y,
-            METER_LABEL,
-            12.0,
-            REGULAR,
-            &NSColor::secondaryLabelColor(),
-        );
-
-        let bar_x = PAD + METER_LABEL + 8.0;
-        let bar_y = y + 5.0;
-        self.fill(
-            bar_x,
-            bar_y,
-            METER_BAR,
-            6.0,
-            3.0,
-            &NSColor::quaternaryLabelColor(),
-        );
-        let fraction = remaining.min(100) as f64 / 100.0;
-        if fraction > 0.0 {
-            let tint = match remaining {
-                0..=10 => NSColor::systemRedColor(),
-                11..=25 => NSColor::systemOrangeColor(),
-                _ => NSColor::controlAccentColor(),
-            };
-            self.fill(
-                bar_x,
-                bar_y,
-                (METER_BAR * fraction).max(6.0),
-                6.0,
-                3.0,
-                &tint,
-            );
-        }
-
-        let percent_x = bar_x + METER_BAR + 8.0;
-        self.number(
-            &format!("{remaining}%"),
-            percent_x,
-            y,
+            66.0,
             12.0,
             MEDIUM,
-            &NSColor::labelColor(),
-        )
-        .setFrameSize(NSSize::new(METER_PERCENT, 16.0));
-        self.number(
-            reset,
-            percent_x + METER_PERCENT + 8.0,
-            y + 1.0,
-            11.0,
-            REGULAR,
-            &NSColor::tertiaryLabelColor(),
-        )
-        .setFrameSize(NSSize::new(METER_RESET, 15.0));
-        self.advance(22.0);
+            &percent_color,
+        );
+        self.fill(
+            PAD + 2.0,
+            y + 22.0,
+            METER_WIDTH - 4.0,
+            5.0,
+            2.5,
+            &NSColor::quaternaryLabelColor(),
+        );
+        if remaining > 0 {
+            let width = (METER_WIDTH - 4.0) * remaining.min(100) as f64 / 100.0;
+            self.fill(
+                PAD + 2.0,
+                y + 22.0,
+                width.max(4.0),
+                5.0,
+                2.5,
+                if remaining <= 10 {
+                    &percent_color
+                } else {
+                    tint
+                },
+            );
+        }
+        let countdown = reset_label(meter.resets_at, now);
+        let clock = reset_clock(meter.resets_at, now);
+        if countdown.is_empty() {
+            self.text(
+                &clock,
+                RESET_X,
+                y + 6.0,
+                RESET_WIDTH,
+                11.0,
+                REGULAR,
+                &secondary,
+            )
+            .setAlignment(NSTextAlignment::Right);
+        } else {
+            canvas::number(
+                &self.view,
+                &clock,
+                RESET_X,
+                y,
+                RESET_WIDTH,
+                12.0,
+                REGULAR,
+                &NSColor::labelColor(),
+            );
+            canvas::number(
+                &self.view,
+                &countdown,
+                RESET_X,
+                y + 16.0,
+                RESET_WIDTH,
+                11.0,
+                REGULAR,
+                &secondary,
+            );
+        }
+        self.advance(40.0);
     }
 
     fn separator(&self) {
         canvas::separator(&self.view, PAD, self.y.get(), CONTENT);
         self.advance(1.0 + SECTION_GAP - 2.0);
-    }
-
-    fn link(&self, symbol: &str, title: &str, action: objc2::runtime::Sel) {
-        let y = self.y.get();
-        self.symbol(symbol, PAD, y, 16.0, &NSColor::secondaryLabelColor());
-        self.plain_button(
-            title,
-            PAD + 24.0,
-            y - 1.0,
-            CONTENT - 24.0,
-            action,
-            -1,
-            &NSColor::secondaryLabelColor(),
-        );
-        self.advance(20.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -838,19 +674,6 @@ impl<'a> Panel<'a> {
         self.fill(x, y, 7.0, 7.0, 3.5, color);
     }
 
-    fn symbol(&self, name: &str, x: f64, y: f64, size: f64, color: &NSColor) {
-        let Some(image) = symbol_image(name, 12.0) else {
-            return;
-        };
-        let button =
-            unsafe { NSButton::buttonWithImage_target_action(&image, None, None, self.mtm) };
-        button.setBordered(false);
-        button.setEnabled(false);
-        button.setContentTintColor(Some(color));
-        button.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(size, size)));
-        self.view.addSubview(&button);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn icon(
         &self,
@@ -861,7 +684,6 @@ impl<'a> Panel<'a> {
         size: f64,
         point_size: f64,
         action: objc2::runtime::Sel,
-        tag: isize,
         color: &NSColor,
     ) {
         let Some(image) = symbol_image(name, point_size) else {
@@ -877,44 +699,11 @@ impl<'a> Panel<'a> {
         };
         button.setBordered(false);
         button.setContentTintColor(Some(color));
-        button.setTag(tag);
         button.setToolTip(Some(&NSString::from_str(tip)));
         button.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(size, size)));
         self.view.addSubview(&button);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn plain_button(
-        &self,
-        title: &str,
-        x: f64,
-        y: f64,
-        width: f64,
-        action: objc2::runtime::Sel,
-        tag: isize,
-        color: &NSColor,
-    ) {
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                Some(self.target),
-                Some(action),
-                self.mtm,
-            )
-        };
-        button.setBordered(false);
-        button.setAlignment(NSTextAlignment::Left);
-        button.setContentTintColor(Some(color));
-        button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        button.setTag(tag);
-        button.setToolTip(Some(&NSString::from_str(title)));
-        button.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, 18.0)));
-        self.view.addSubview(&button);
-    }
-
-    /// An invisible button over a block of content, added last so it receives
-    /// the click wherever it lands.
     fn overlay(
         &self,
         x: f64,
@@ -954,6 +743,40 @@ fn symbol_image(name: &str, point_size: f64) -> Option<Retained<NSImage>> {
     image.imageWithSymbolConfiguration(&configuration)
 }
 
+fn quota_issue(error: &str) -> String {
+    // Keep raw provider errors out of the popover.
+    let (provider, reason) = error.split_once(':').unwrap_or(("Quota", error));
+    let reason = reason.to_ascii_lowercase();
+    if reason.contains("codex cli not found") {
+        return "Install the Codex CLI".into();
+    }
+    if provider == "Claude" && reason.contains("start `claude`") {
+        return "Open Claude Code to refresh sign-in".into();
+    }
+    if ["sign in", "signed in", "expired"]
+        .iter()
+        .any(|phrase| reason.contains(phrase))
+    {
+        format!("Sign in to {provider}")
+    } else if reason.contains("timed out") || reason.contains("in time") {
+        format!("{provider} timed out")
+    } else {
+        format!("{provider} unavailable")
+    }
+}
+
+fn refresh_label(refreshing: bool, all_failed: bool, updated_at: u64, now: u64) -> String {
+    if refreshing {
+        return "Refreshing…".into();
+    }
+    let updated = updated_label(updated_at, now);
+    if all_failed {
+        updated.replacen("Updated", "Checked", 1)
+    } else {
+        updated
+    }
+}
+
 fn updated_label(updated_at: u64, now: u64) -> String {
     match now.saturating_sub(updated_at) {
         0..=59 => "Updated just now".into(),
@@ -962,22 +785,28 @@ fn updated_label(updated_at: u64, now: u64) -> String {
     }
 }
 
-fn hooks_button_label(installed: bool) -> &'static str {
-    if installed {
-        "Reinstall agent hooks…"
-    } else {
-        "Enable agent hooks…"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hook_setup_stays_available_after_installation() {
-        assert_eq!(hooks_button_label(false), "Enable agent hooks…");
-        assert_eq!(hooks_button_label(true), "Reinstall agent hooks…");
+    fn refresh_state_takes_priority_over_stale_timestamps() {
+        assert_eq!(refresh_label(true, true, 100, 130), "Refreshing…");
+        assert_eq!(refresh_label(false, true, 100, 130), "Checked just now");
+        assert_eq!(refresh_label(false, false, 100, 130), "Updated just now");
+        assert_eq!(
+            quota_issue("Cursor: Cursor is not signed in"),
+            "Sign in to Cursor"
+        );
+        assert_eq!(quota_issue("Claude: /private/path"), "Claude unavailable");
+        assert_eq!(
+            quota_issue("Claude: OAuth token expired; start `claude` once"),
+            "Open Claude Code to refresh sign-in"
+        );
+        assert_eq!(
+            quota_issue("Codex: codex did not answer in time"),
+            "Codex timed out"
+        );
     }
 
     #[test]

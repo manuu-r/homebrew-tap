@@ -4,24 +4,18 @@ use std::{env, fs, path::PathBuf};
 const CONFIG_FILE: &str = "config.json";
 pub const REFRESH_CHOICES: [u64; 4] = [60, 120, 300, 900];
 
-/// User-controlled settings for the optional menu-bar sections.
-///
-/// An empty calendar name list means every calendar available through macOS
-/// Calendar. The configuration intentionally uses names rather than opaque
-/// EventKit IDs so it can be edited without a separate setup screen.
+/// User-controlled settings for the usage monitor.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub refresh_seconds: u64,
     pub providers: ProviderConfig,
-    pub calendar: CalendarConfig,
-    pub tasks: TasksConfig,
-    pub todos: Vec<Todo>,
-    pub accessories: AccessoryConfig,
+    // Preserve unrecognized settings on disk when editing a preference.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Which agents Gauge asks about. Turning one off removes it from the menu-bar
-/// title, the popover, and every paired accessory, and skips its network call.
+/// Disabled providers are hidden from the menu bar and skipped during refresh.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProviderConfig {
@@ -38,48 +32,12 @@ fn enabled() -> bool {
     true
 }
 
-/// Optional local-network extension for paired displays and future Gauge
-/// accessories. Pairing controls this setting; users never manage ports or
-/// bearer tokens themselves.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AccessoryConfig {
-    pub enabled: bool,
-    pub port: u16,
-    pub display_name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct CalendarConfig {
-    pub enabled: bool,
-    pub calendar_names: Vec<String>,
-    pub max_events: usize,
-    pub look_ahead_hours: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TasksConfig {
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Todo {
-    pub title: String,
-    #[serde(default)]
-    pub completed: bool,
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
             refresh_seconds: 120,
             providers: ProviderConfig::default(),
-            calendar: CalendarConfig::default(),
-            tasks: TasksConfig::default(),
-            todos: Vec::new(),
-            accessories: AccessoryConfig::default(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -91,33 +49,6 @@ impl Default for ProviderConfig {
             claude: true,
             cursor: true,
         }
-    }
-}
-
-impl Default for AccessoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            port: 45_831,
-            display_name: "Gauge on this Mac".into(),
-        }
-    }
-}
-
-impl Default for CalendarConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            calendar_names: Vec::new(),
-            max_events: 1,
-            look_ahead_hours: 24,
-        }
-    }
-}
-
-impl Default for TasksConfig {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }
 
@@ -174,63 +105,37 @@ pub fn update(edit: impl FnOnce(&mut Config)) -> Result<Config, String> {
     Ok(config)
 }
 
-pub fn set_accessories_enabled(enabled: bool) -> Result<Config, String> {
-    update(|config| config.accessories.enabled = enabled)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-pub fn toggle_todo(index: usize) -> Result<(), String> {
-    let mut config = load_or_create()?;
-    let todo = config
-        .todos
-        .get_mut(index)
-        .ok_or("that to-do no longer exists")?;
-    todo.completed = !todo.completed;
-    save(&config)
-}
-
-pub fn delete_todo(index: usize) -> Result<(), String> {
-    let mut config = load_or_create()?;
-    if index >= config.todos.len() {
-        return Err("that to-do no longer exists".into());
+    #[test]
+    fn new_settings_only_contain_usage_preferences() {
+        assert_eq!(
+            serde_json::to_value(Config::default()).unwrap(),
+            json!({
+                "refresh_seconds": 120,
+                "providers": {"codex": true, "claude": true, "cursor": true}
+            })
+        );
     }
-    config.todos.remove(index);
-    save(&config)
-}
 
-pub fn update_todo(index: usize, title: impl Into<String>) -> Result<(), String> {
-    let title = title.into();
-    let title = title.trim();
-    if title.is_empty() {
-        return Ok(());
+    #[test]
+    fn updating_preferences_preserves_legacy_settings_verbatim_as_json() {
+        let original = json!({
+            "legacy": {"enabled": false, "labels": ["work", "home"]},
+            "items": [
+                {"title": "One", "note": null},
+                {"title": "Two"}
+            ]
+        });
+        let mut config: Config = serde_json::from_value(original.clone()).unwrap();
+        config.providers.cursor = false;
+        let saved = serde_json::to_value(config).unwrap();
+
+        assert_eq!(saved["providers"]["cursor"], false);
+        assert_eq!(saved["legacy"], original["legacy"]);
+        assert_eq!(saved["items"], original["items"]);
     }
-    let mut config = load_or_create()?;
-    let todo = config
-        .todos
-        .get_mut(index)
-        .ok_or("that to-do no longer exists")?;
-    todo.title = title.into();
-    save(&config)
-}
-
-pub fn todo_is_completed(index: usize) -> Result<bool, String> {
-    let config = load_or_create()?;
-    config
-        .todos
-        .get(index)
-        .map(|todo| todo.completed)
-        .ok_or_else(|| "that to-do no longer exists".into())
-}
-
-pub fn add_todo(title: impl Into<String>) -> Result<(), String> {
-    let title = title.into();
-    let title = title.trim();
-    if title.is_empty() {
-        return Ok(());
-    }
-    let mut config = load_or_create()?;
-    config.todos.push(Todo {
-        title: title.into(),
-        completed: false,
-    });
-    save(&config)
 }

@@ -5,47 +5,53 @@
 Report security issues through a private
 [GitHub security advisory](https://github.com/manuu-r/homebrew-tap/security/advisories/new).
 
-## Data handling
+## Quota and token data
 
-- Gauge reads state that already exists on the machine and sends no analytics.
-- Gauge never writes, refreshes, or copies the Codex or Claude credentials it
-  uses to read quota.
-- The Claude OAuth token is read from the macOS keychain (or
-  `~/.claude/.credentials.json`) and passed to curl over stdin, so it does not
-  appear in `ps` output. It is used only for `GET /api/oauth/usage`.
-- Codex usage is read over the local `codex app-server` stdio protocol.
-- A Wi-Fi password retrieved from the user's Keychain or entered during
-  accessory setup exists only in memory while Gauge sends it through the
-  encrypted Bluetooth provisioning session. Gauge does not make another copy
-  on the Mac. The ESP32 Wi-Fi stack saves its station configuration in NVS so
-  the device can reconnect automatically.
-- macOS Location access is used only to let CoreWLAN return the name of the
-  currently connected Wi-Fi network. Gauge does not request coordinates or
-  start location updates.
+Gauge uses existing sign-ins to check quota for enabled providers. It sends
+no analytics.
 
-## Accessory security
+- **Codex** handles its own sign-in. Gauge asks the local `codex app-server`
+  for rate limits over standard input and output.
+- **Claude** uses the OAuth token stored by Claude Code in the macOS Keychain
+  or `~/.claude/.credentials.json`. Gauge requests usage from
+  `https://api.anthropic.com/api/oauth/usage`.
+- **Cursor** uses the access token from Cursor’s local state database, opened
+  read-only. Gauge requests current plan usage from `api2.cursor.sh`.
 
-- Gauge has no standalone Wi-Fi/BLE server mode, command-line token, or global
-  accessory secret. Local-network sharing exists only inside the running
-  menu-bar app and is enabled automatically when the user starts pairing.
-- Commissioning uses standard Bluetooth LE Secure Connections with bonding,
-  MITM protection, and the DisplayYesNo numeric-comparison association model.
-  macOS and the accessory display the same six-digit value and both require
-  physical confirmation before Wi-Fi or Gauge credentials cross the encrypted
-  link. The accessory's physical input mechanism is outside Gauge's protocol.
-- Every paired device gets an independent random 256-bit bearer credential.
-  The Mac stores it in Keychain under `dev.gauge.accessory`; the ESP32 stores
-  its copy in NVS. Removing a device deletes only that device's Keychain item.
-- Runtime authentication accepts exactly one `Authorization: Bearer <token>`
-  header. Tokens in query parameters and alternate headers are rejected.
-- `/v1/dashboard` is served from the app's cached snapshot and is never
-  exposed without a valid paired-device credential. `/health` and
-  `/v1/accessory` expose protocol metadata only.
-- A compatible accessory should provide an intentional local unpair action
-  that clears its bond, Wi-Fi credentials, bearer credential, and dashboard
-  cache. When Gauge is reachable, it can use the device credential to revoke
-  its Mac-side record as well.
-- Runtime HTTP is intended only for a trusted local Wi-Fi network and does not
-  provide TLS. Do not forward its port or expose it to the internet. A future
-  protocol version should use TLS with device trust anchoring before supporting
-  untrusted or routed networks.
+Gauge passes Claude and Cursor credentials to `curl` through standard input
+to keep them out of command-line arguments. Gauge does not store or refresh
+these credentials.
+
+Gauge computes token totals locally from Codex and Claude Code session logs.
+Transcript contents stay on the Mac. The `--stats` export can include model
+names, project paths, session IDs and pending requests. Review it before
+sharing.
+
+## Agent reviews
+
+Hooks are optional. Setup updates `~/.codex/hooks.json` and
+`~/.claude/settings.json` or their configured equivalents. It saves
+owner-only backups of existing files alongside them. Backups can contain
+sensitive settings.
+
+- **Alerts only** records notices. **Tray approvals** adds `--tray-approval`
+  to the two `PermissionRequest` handlers. Gauge only returns an allow
+  decision after an explicit **Approve once**. It does not execute the
+  requested command, modify its input or grant lasting permissions.
+- The hook and tray communicate over a Unix socket in a private directory.
+  Both check the macOS user and the Gauge executable path. Use the same
+  trusted build for both, and protect the executable and agent settings
+  from modification.
+- The hook checks the request ID, provider and session before answering.
+  A decision applies to one live request. **Use agent**, **Dismiss**,
+  timeouts and disconnections grant no permission.
+- The full review travels in memory. Gauge saves notices in owner-only
+  files under `~/Library/Application Support/Gauge/attention`. These may
+  include command text or a question. Dismissing a notice removes its
+  message and project while keeping matching metadata. Gauge cleans up
+  resolved notices and expires abandoned entries after an hour when
+  checking for pending requests.
+
+Turning off a provider disables its tray approvals and hides its notices.
+Installed hooks can still record events. See [Manage hooks](README.md#manage-hooks)
+for removal instructions.

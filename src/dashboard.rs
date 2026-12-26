@@ -1,13 +1,8 @@
-//! One immutable application snapshot shared by the menu bar and every paired
-//! accessory. Device requests never trigger provider or Calendar fetches
-//! themselves.
-
-use serde_json::{json, Value};
+//! A snapshot of local settings and the latest provider usage.
 
 use crate::{
-    calendar::{self, CalendarEvent},
     config::{self, Config},
-    fetch_enabled, now_seconds, summary, Usage,
+    fetch_enabled, now_seconds, Usage,
 };
 
 #[derive(Clone)]
@@ -17,134 +12,115 @@ pub struct DashboardSnapshot {
     pub settings_error: Option<String>,
     pub usages: Vec<Usage>,
     pub quota_errors: Vec<String>,
-    pub calendar_events: Vec<CalendarEvent>,
-    pub calendar_error: Option<String>,
 }
 
 impl DashboardSnapshot {
-    pub fn collect() -> Self {
+    /// Show the tray as soon as local settings load, before provider I/O.
+    pub fn loading() -> Self {
         let (config, settings_error) = match config::load_or_create() {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
         };
-        let (usages, quota_errors) = fetch_enabled(&config.providers);
-        let (calendar_events, calendar_error) = match calendar::fetch(&config.calendar) {
-            Ok(events) => (events, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
         Self {
-            generated_at: now_seconds(),
+            generated_at: 0,
             config,
             settings_error,
-            usages,
-            quota_errors,
-            calendar_events,
-            calendar_error,
+            usages: Vec::new(),
+            quota_errors: vec!["Refreshing agent usage".into()],
         }
     }
 
-    pub fn json(&self) -> Value {
-        let providers = self
-            .usages
-            .iter()
-            .map(|usage| {
-                json!({
-                    "name": usage.name,
-                    "remaining_percent": usage.remaining_percent(),
-                    "limits": usage.limits.iter().map(|limit| json!({
-                        "label": limit.label,
-                        "used_percent": limit.used_percent,
-                        "remaining_percent": limit.remaining_percent(),
-                        "resets_at": limit.resets_at,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let events = self
-            .calendar_events
-            .iter()
-            .map(|event| {
-                json!({
-                    "title": event.title,
-                    "starts_at": event.starts_at as i64,
-                    "ends_at": event.ends_at as i64,
-                    "all_day": event.all_day,
-                })
-            })
-            .collect::<Vec<_>>();
-        let todos = self
-            .config
-            .todos
-            .iter()
-            .enumerate()
-            .map(|(id, todo)| {
-                json!({
-                    "id": id,
-                    "title": todo.title,
-                    "completed": todo.completed,
-                })
-            })
-            .collect::<Vec<_>>();
-
-        json!({
-            "protocol": "dev.gauge.dashboard",
-            "schema_version": 1,
-            "generated_at": self.generated_at,
-            "refresh_seconds": self.config.refresh_seconds,
-            "quota": {
-                "summary": summary(&self.usages),
-                "providers": providers,
-                "errors": self.quota_errors,
-            },
-            "calendar": {
-                "enabled": self.config.calendar.enabled,
-                "events": events,
-                "error": self.calendar_error,
-            },
-            "todos": todos,
-            "errors": {
-                "settings": self.settings_error,
-            },
-        })
+    pub fn collect() -> Self {
+        let mut snapshot = Self::loading();
+        (snapshot.usages, snapshot.quota_errors) = fetch_enabled(&snapshot.config.providers);
+        snapshot.generated_at = now_seconds();
+        snapshot
     }
 
-    pub fn json_string(&self) -> String {
-        self.json().to_string()
+    /// Check just after the first upcoming reset even on a long refresh interval.
+    /// A provider may continue reporting an old reset for several reads.
+    pub fn next_refresh_at(&self) -> u64 {
+        let scheduled = self
+            .generated_at
+            .saturating_add(self.config.refresh_seconds.clamp(30, 3600));
+        self.usages
+            .iter()
+            .flat_map(|usage| &usage.limits)
+            .filter_map(|limit| limit.resets_at)
+            .filter(|&reset| reset > self.generated_at)
+            .map(|reset| reset.saturating_add(1))
+            .min()
+            .unwrap_or(scheduled)
+            .min(scheduled)
+    }
+
+    /// Settings may change while a quota read is in flight.
+    pub fn apply_config(&mut self, config: Config) {
+        let enabled = |name: &str| match name {
+            "Codex" => config.providers.codex,
+            "Claude" => config.providers.claude,
+            "Cursor" => config.providers.cursor,
+            _ => false,
+        };
+        self.usages.retain(|usage| enabled(usage.name));
+        self.quota_errors
+            .retain(|error| error.split_once(':').is_none_or(|(name, _)| enabled(name)));
+        self.config = config;
+        self.settings_error = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Todo, Limit};
 
     #[test]
-    fn preserves_the_version_one_edge_schema() {
-        let mut config = Config::default();
-        config.todos.push(Todo {
-            title: "Ship accessory firmware".into(),
-            completed: false,
-        });
-        let snapshot = DashboardSnapshot {
+    fn refreshes_at_the_first_upcoming_reset_and_skips_past_ones() {
+        let mut snapshot = DashboardSnapshot {
+            generated_at: 100,
+            config: Config::default(),
+            settings_error: None,
+            usages: vec![Usage {
+                name: "Claude",
+                limits: [None, Some(84), Some(132), Some(128), Some(900)]
+                    .map(|resets_at| crate::Limit {
+                        label: "weekly".into(),
+                        used_percent: 63.0,
+                        resets_at,
+                    })
+                    .to_vec(),
+            }],
+            quota_errors: vec![],
+        };
+        assert_eq!(snapshot.next_refresh_at(), 129);
+        snapshot.generated_at = 129;
+        assert_eq!(snapshot.next_refresh_at(), 133);
+        snapshot.generated_at = 133;
+        assert_eq!(snapshot.next_refresh_at(), 253);
+        snapshot.config.refresh_seconds = 1;
+        assert_eq!(snapshot.next_refresh_at(), 163);
+    }
+
+    #[test]
+    fn changes_during_a_refresh_cannot_restore_disabled_data() {
+        let mut snapshot = DashboardSnapshot {
             generated_at: 42,
-            config,
+            config: Config::default(),
             settings_error: None,
             usages: vec![Usage {
                 name: "Codex",
-                limits: vec![Limit {
-                    label: "Weekly".into(),
-                    used_percent: 25.0,
-                    resets_at: Some(99),
-                }],
+                limits: Vec::new(),
             }],
-            quota_errors: Vec::new(),
-            calendar_events: Vec::new(),
-            calendar_error: None,
+            quota_errors: vec!["Claude: unavailable".into(), "Cursor: unavailable".into()],
         };
-        let json = snapshot.json();
-        assert_eq!(json["protocol"], "dev.gauge.dashboard");
-        assert_eq!(json["schema_version"], 1);
-        assert_eq!(json["quota"]["providers"][0]["remaining_percent"], 75);
-        assert_eq!(json["todos"][0]["title"], "Ship accessory firmware");
+        let mut latest = Config::default();
+        latest.providers.codex = false;
+        latest.providers.claude = false;
+        latest.refresh_seconds = 300;
+        snapshot.apply_config(latest);
+        assert_eq!(snapshot.generated_at, 42);
+        assert!(snapshot.usages.is_empty());
+        assert_eq!(snapshot.quota_errors, ["Cursor: unavailable"]);
+        assert_eq!(snapshot.config.refresh_seconds, 300);
     }
 }
