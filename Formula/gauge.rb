@@ -1,16 +1,10 @@
 class Gauge < Formula
   desc "Monitor Codex, Claude and Cursor quotas in the macOS menu bar"
   homepage "https://github.com/manuu-r/homebrew-tap"
-  url "https://github.com/manuu-r/homebrew-tap/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "90e36ed50b724aa5d70ad88f32fa6f60c8f0b62546e59a716bf6770cc2fdec2f"
+  url "https://github.com/manuu-r/homebrew-tap/archive/refs/tags/v0.3.0.tar.gz"
+  sha256 "a4599396d72f8f8d3cf67e7a8ea623d30ddc998346b03b689dd3c2f1f22e8af4"
   license "MIT"
   head "https://github.com/manuu-r/homebrew-tap.git", branch: "main"
-
-  bottle do
-    root_url "https://github.com/manuu-r/homebrew-tap/releases/download/v0.2.0"
-    rebuild 1
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "b37db2029fa48708898787377f817ea9d1741bff61e7f238b876178bc1e7f82f"
-  end
 
   depends_on "rust" => :build
   # Reads the macOS keychain via security(1) and drives the macOS menu bar.
